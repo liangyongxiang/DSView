@@ -10,6 +10,7 @@
 #include "logic_source.h"
 #include "device_selected.h"
 #include "srzip_session_conversion.h"
+#include "session_timeout.h"
 #include "waveform_archive_output.h"
 #include "waveform_session.h"
 
@@ -534,6 +535,8 @@ void cli_waveform_session_datafeed_callback(
 static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 				     enum cli_waveform_source_kind source_kind,
 				     enum cli_stream_mode stream_mode,
+				     uint64_t samplerate,
+				     uint64_t limit_samples,
 				     uint64_t time_msec,
 				     int *stop_collect_called)
 {
@@ -544,9 +547,13 @@ static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 	    source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE &&
 	    time_msec > 0;
 	int wall_stop_requested = 0;
+	uint64_t guard_timeout_msec;
 
+	guard_timeout_msec = cli_waveform_session_guard_timeout_msec(
+		source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE,
+		time_msec, samplerate, limit_samples);
 	clock_gettime(CLOCK_REALTIME, &guard_deadline);
-	timespec_add_msec(&guard_deadline, 120000);
+	timespec_add_msec(&guard_deadline, guard_timeout_msec);
 	if (use_wall_deadline) {
 		clock_gettime(CLOCK_REALTIME, &wall_deadline);
 		timespec_add_msec(&wall_deadline, time_msec);
@@ -672,7 +679,8 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	collect_started = 1;
 
 	wait_for_waveform_session(runtime, request->source_kind,
-				  request->stream_mode, request->time_msec,
+				  request->stream_mode, request->samplerate,
+				  request->limit_samples, request->time_msec,
 				  &stop_collect_called);
 	pthread_mutex_unlock(&runtime->mutex);
 	mutex_locked = 0;

@@ -14,6 +14,7 @@ set(DSVIEW_CLI_STANDALONE OFF)
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(DSVIEW_CLI_STANDALONE ON)
     project(dsview-cli LANGUAGES C)
+    include(CTest)
 endif()
 
 include(GNUInstallDirs)
@@ -107,6 +108,7 @@ add_executable(dsview-cli
     command/export_run.c
     waveform/srzip_session_conversion.c
     waveform/session_metadata.c
+    waveform/session_timeout.c
     waveform/waveform_session.c
     waveform/waveform_archive_output.c
     waveform/waveform_archive_output_none.c
@@ -201,6 +203,11 @@ add_executable(dsview-cli-device-config-test
     tests/libsigrok_parse_stubs.c
     command/parse.c
     device/device_config.c
+)
+
+add_executable(dsview-cli-session-timeout-test
+    tests/session_timeout_test.c
+    waveform/session_timeout.c
 )
 
 target_include_directories(dsview-cli PRIVATE
@@ -303,6 +310,11 @@ target_include_directories(dsview-cli-device-config-test PRIVATE
     ${GLIB_INCLUDE_DIRS}
 )
 
+target_include_directories(dsview-cli-session-timeout-test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}"
+    ${DSVIEW_CLI_MODULE_DIRS}
+)
+
 target_compile_definitions(dsview-cli PRIVATE
     HAVE_LIBUSB_1_0=1
     HAVE_DSL_DEVICE=1
@@ -380,6 +392,13 @@ set_target_properties(dsview-cli-device-config-test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${DSVIEW_ROOT_DIR}/build.dir"
 )
 
+set_target_properties(dsview-cli-session-timeout-test PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED YES
+    C_EXTENSIONS NO
+    RUNTIME_OUTPUT_DIRECTORY "${DSVIEW_ROOT_DIR}/build.dir"
+)
+
 if(NOT MSVC)
     target_compile_options(dsview-cli PRIVATE
         -Wno-unused-result
@@ -430,6 +449,12 @@ if(NOT MSVC)
         -Wno-implicit-function-declaration
     )
     target_compile_options(dsview-cli-device-config-test PRIVATE
+        -Wno-unused-result
+        -Wno-unused-variable
+        -Wno-unused-function
+        -Wno-implicit-function-declaration
+    )
+    target_compile_options(dsview-cli-session-timeout-test PRIVATE
         -Wno-unused-result
         -Wno-unused-variable
         -Wno-unused-function
@@ -499,6 +524,8 @@ add_test(NAME dsview-cli-channel-selection-state-test
     COMMAND dsview-cli-channel-selection-state-test)
 add_test(NAME dsview-cli-device-config-test
     COMMAND dsview-cli-device-config-test)
+add_test(NAME dsview-cli-session-timeout-test
+    COMMAND dsview-cli-session-timeout-test)
 
 install(TARGETS dsview-cli DESTINATION ${CMAKE_INSTALL_BINDIR})
 
