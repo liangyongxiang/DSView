@@ -19,6 +19,14 @@ int main(int argc, char **argv)
 	int rc = 1;
 
 	signal(SIGTERM, on_sigterm);
+#ifdef _WIN32
+	/* msvcrt 进程无法从外部接收 SIGTERM(Windows 无跨进程 SIGTERM 投递;
+	 * TerminateProcess 不经过信号处理器)。控制台 CTRL_BREAK_EVENT 由 CRT
+	 * 映射为 SIGBREAK, 是 Windows 上唯一可定向投递(programmatic, 按进程组)
+	 * 的优雅停止通道 —— vsf-bench 经 GenerateConsoleCtrlEvent 发送它来实现
+	 * 长采集中途停止且保全 .dsl(强杀则 capture.bin 不打包, 波形全丢)。 */
+	signal(SIGBREAK, on_sigterm);
+#endif
 
 	cli_command_option_state_init(&opts_storage);
 	cli_command_shape_init(&command_shape_storage);
