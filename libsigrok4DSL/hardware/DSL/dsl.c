@@ -2360,12 +2360,19 @@ static void receive_transfer(struct libusb_transfer *transfer)
     uint8_t *cur_buf = transfer->buffer;
     struct DSL_context *devc = transfer->user_data;
     struct sr_dev_inst *sdi = devc->cb_data;
+    gboolean abort_pending = FALSE;   /* 尾部数据保全: 见下方注释 */
 
     if (devc->status == DSL_START)
         devc->status = DSL_DATA;
 
-    if (devc->abort)
-        devc->status = DSL_STOP;
+    /* ★尾部数据保全(2026-08-01): abort 到达时【本次 transfer 里已经收到的数据仍要
+     * 转发】, 状态切 DSL_STOP 推迟到转发之后(见本函数末尾)。
+     * 原实现在此处立刻置 DSL_STOP, 而下方转发块的前置条件是 status==DSL_DATA ——
+     * 于是停止瞬间已躺在 USB 缓冲里、本次回调携带的数据被整批丢弃。丢失量正比于
+     * 在途数据量(吞吐越高丢得越多), 实测: 100MHz 单通道丢 0.7%、三通道丢 5.7%,
+     * 20MHz 八通道亦有可观尾损; 2MHz 低吞吐几乎无损(99.9%)——与"在途缓冲被丢"
+     * 完全吻合。停止本身是正常流程(--time 到期/用户早停), 不该损失已采数据。 */
+    abort_pending = devc->abort;
 
     sr_detail("%llu: receive_transfer(): status %d; timeout %d; received %d bytes.",
         (u64_t)g_get_monotonic_time(), transfer->status, transfer->timeout, transfer->actual_length);
@@ -2473,6 +2480,13 @@ static void receive_transfer(struct libusb_transfer *transfer)
             }
         }
     }
+
+    /* ★尾部数据保全(2026-08-01): abort 的响应推迟到【本次数据处理完成之后】。
+     * 放在此处(而非函数入口)有两个必要性: ①本次 transfer 已收到的数据仍走完转发,
+     * 不再被丢弃; ②空 transfer(actual_length==0, 不进上面的数据块)也能正常置 STOP,
+     * 否则 abort 后若恰好来一批空包会永远停不下来。 */
+    if (abort_pending && devc->status == DSL_DATA)
+        devc->status = DSL_STOP;
 
     if (devc->status == DSL_DATA)
         resubmit_transfer(transfer);

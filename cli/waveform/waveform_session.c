@@ -3,6 +3,7 @@
  */
 
 #include "channel_selection_state.h"
+#include "command_internal.h"
 #include "command_result.h"
 #include "shape.h"
 #include "runtime.h"
@@ -708,8 +709,41 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 		goto done;
 	}
 
+	/* ★数据保全优先(2026-08-01): 落盘【先于】截断判定。
+	 * 原实现把截断判定放在 finalize 之前, 判定不过就 goto done —— 已经采到的
+	 * 数据【整份丢弃】。实测代价: 100MHz 请求 150s/200s/300s 各跑满全程后一律
+	 * exit 1 且无输出文件, 上百秒的波形白采; 而同条件 3s 采集(比例刚好过 90%)
+	 * 正常出文件。丢弃使"长采集必失败且无证据"，既浪费台架时间, 也让截断本身
+	 * 无法被离线诊断(拿不到实际样本数分布)。
+	 * 现在: 无论是否截断都先 finalize 落盘, 再做截断判定并按原语义报错退出
+	 * (rc 保持非 0, 显形不变)。故障可诊断, 数据不丢失。 */
 	if (cli_waveform_archive_finalize(archive, &error_text) != 0)
 		goto done;
+
+	/* F3(2026-07-27): 结束校验实际样本数 vs 期望 —— 不足 90% 即判截断,
+	 * 显形报错误退出(容差 10% 覆盖 Windows 漏尾率, F1 根治后可收紧到 2%)。
+	 * 豁免: 用户主动早停(CTRL_BREAK/SIGTERM, 见 main.c g_user_stop_requested)
+	 * —— 早停时样本必然少于整窗期望, 是合法用法(fast fail 保第一现场波形)
+	 * 而非截断故障, 已采数据必须照常落盘并 exit 0(2026-07-27 回归: 早停
+	 * 被判截断 → 不落盘 exit 1, vsf-bench la.stop 后续 decode 找不到文件)。 */
+	{
+		uint64_t expected = cli_device_config_capture_expected_samples(
+			request->limit_samples, request->samplerate,
+			request->time_msec);
+		if (result &&
+		    cli_device_config_capture_is_truncated(
+			    result->sample_count, expected,
+			    cli_command_user_stop_requested())) {
+			static char trunc_buf[160];
+			snprintf(trunc_buf, sizeof(trunc_buf),
+				 "capture truncated: got %llu samples, expected >= %llu (90%% of %llu)",
+				 (unsigned long long)result->sample_count,
+				 (unsigned long long)(expected - expected / 10ULL),
+				 (unsigned long long)expected);
+			error_text = trunc_buf;
+			goto done;
+		}
+	}
 
 	rc = 0;
 
