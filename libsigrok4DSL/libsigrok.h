@@ -1336,6 +1336,19 @@ struct ds_device_base_info
 	char 	name[150];
 };
 
+struct ds_device_scan_info
+{
+	ds_device_handle handle;
+	char 	name[150];
+	char 	driver_name[20];
+	char 	serial[64];
+	char 	usb_path[64];
+	char 	conn[32];
+	int 	dev_type;
+	uint8_t bus;
+	uint8_t address;
+};
+
 struct ds_device_full_info
 {
 	ds_device_handle handle;
@@ -1409,6 +1422,7 @@ SR_API void ds_set_user_data_dir(const char *dir);
  * User need call g_free() to release the buffer. If the list is empty, the out_list is null.
  */
 SR_API int ds_get_device_list(struct ds_device_base_info** out_list, int *out_count);
+SR_API int ds_get_device_scan_list(struct ds_device_scan_info **out_list, int *out_count);
 
 /**
  * Active a device.

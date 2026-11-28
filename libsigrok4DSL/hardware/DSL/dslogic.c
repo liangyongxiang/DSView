@@ -434,6 +434,7 @@ static GSList *scan(GSList *options)
            
             usb_dev_info = sr_usb_dev_inst_new(bus, address);
             usb_dev_info->usb_dev = device_handle;
+            dsl_usb_fill_identity(device_handle, usb_dev_info);
             sdi->conn = usb_dev_info;
             sdi->status = SR_ST_INACTIVE; 
 
@@ -1283,6 +1284,7 @@ static int dev_open(struct sr_dev_inst *sdi)
         if (ret != SR_OK){
             sr_err("%s:%d, Failed to call dsl_wr_reg()!",
                         __func__, __LINE__);
+            dsl_dev_close(sdi);
             ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
             return ret;
         }
@@ -1354,6 +1356,8 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     struct ctl_rd_cmd rd_cmd;
     uint8_t hw_info;
     int ret;
+    int64_t now_us;
+    gboolean idle_check_due = FALSE;
 
     (void)fd;
     (void)revents;
@@ -1362,19 +1366,43 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     devc = sdi->priv;
     usb = sdi->conn;
 
-    tv.tv_sec = tv.tv_usec = 0;
+#ifdef _WIN32
+    tv.tv_sec = 0;
+    tv.tv_usec = 5000;
+#else
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+#endif
     libusb_handle_events_timeout_completed(drvc->sr_ctx->libusb_ctx, &tv, &completed);
 
-    if (devc->trf_completed)
+    now_us = g_get_monotonic_time();
+    if (devc->trf_completed) {
         devc->empty_poll_count = 0;
-    else
+        devc->last_idle_check_us = now_us;
+    } else {
         devc->empty_poll_count++;
+#ifdef _WIN32
+        if (now_us - devc->last_idle_check_us >= 500000)
+            idle_check_due = TRUE;
+#else
+        if (devc->empty_poll_count > MAX_EMPTY_POLL)
+            idle_check_due = TRUE;
+#endif
+    }
 
-    // --
-    // progress check
-    // must before overflow check (1ch@10K)
-    // --
-    if ((devc->empty_poll_count > MAX_EMPTY_POLL) && (devc->status == DSL_START)) {
+    if (devc->abort && devc->submitted_transfers > 0 && devc->status != DSL_FINISH) {
+        if (devc->abort_start_us == 0)
+            devc->abort_start_us = now_us;
+        if ((!devc->trf_completed && now_us - devc->abort_start_us >= 150000) ||
+            (now_us - devc->abort_start_us >= 500000)) {
+            dsl_cancel_transfers(devc);
+            tv.tv_sec = 0;
+            tv.tv_usec = 10000;
+            libusb_handle_events_timeout_completed(drvc->sr_ctx->libusb_ctx, &tv, &completed);
+        }
+    }
+
+    if (idle_check_due && (devc->status == DSL_START)) {
         devc->mstatus.captured_cnt0 = 0;
         rd_cmd.header.dest = DSL_CTL_I2C_STATUS;
         rd_cmd.header.offset = 0;
@@ -1384,11 +1412,11 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
             sr_err("Failed to get progress infos.");
 
         devc->empty_poll_count = 0;
+        devc->last_idle_check_us = now_us;
     }
 
-    // overflow check
     if (devc->stream) {
-        if (devc->empty_poll_count > MAX_EMPTY_POLL) {
+        if (idle_check_due) {
             rd_cmd.header.dest = DSL_CTL_HW_STATUS;
             rd_cmd.header.size = 1;
             hw_info = 0;
@@ -1402,11 +1430,11 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
                 report_overflow(devc);
 
             devc->empty_poll_count = 0;
+            devc->last_idle_check_us = now_us;
         }
     }
 
     if (devc->status == DSL_FINISH) {
-        /* Remove polling */
         remove_sources(devc);
     }
 
@@ -1441,6 +1469,8 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     devc->num_bytes = 0;
     devc->empty_transfer_count = 0;
     devc->empty_poll_count = 0;
+    devc->last_idle_check_us = g_get_monotonic_time();
+    devc->abort_start_us = 0;
     devc->status = DSL_INIT;
     devc->num_transfers = 0;
     devc->submitted_transfers = 0;
@@ -1499,9 +1529,12 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     /* setup callback function for data transfer */
 #ifdef _WIN32
     ret = sr_session_source_add_channel(devc->channel,
-            G_IO_IN | G_IO_ERR, dsl_get_timeout(sdi), receive_data, sdi);
-    if (ret != SR_OK)
+            G_IO_IN | G_IO_ERR, 0, receive_data, sdi);
+    if (ret != SR_OK) {
+        devc->abort = TRUE;
+        dsl_cancel_transfers(devc);
         return ret;
+    }
 #else
     lupfd = libusb_get_pollfds(drvc->sr_ctx->libusb_ctx);
     for (i = 0; lupfd[i]; i++);
@@ -1525,6 +1558,11 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     if ((ret = command_ctl_wr(usb->devhdl, wr_cmd)) != SR_OK) {
         devc->status = DSL_ERROR;
         devc->abort = TRUE;
+        dsl_cancel_transfers(devc);
+        remove_sources(devc);
+        wr_cmd.header.dest = DSL_CTL_STOP;
+        wr_cmd.header.size = 0;
+        (void)command_ctl_wr(usb->devhdl, wr_cmd);
         return ret;
     }
     devc->status = DSL_START;

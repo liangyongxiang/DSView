@@ -210,6 +210,8 @@ struct sr_usb_dev_inst {
 	uint8_t address;
 	struct libusb_device_handle *devhdl;
 	struct libusb_device *usb_dev;
+	char serial[64];
+	char usb_path[64];
 };
 
 #define SERIAL_PARITY_NONE 0

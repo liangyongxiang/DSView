@@ -304,6 +304,67 @@ SR_PRIV gboolean dsl_check_conf_profile(libusb_device *dev)
     return bSucess;
 }
 
+SR_PRIV void dsl_usb_fill_identity(libusb_device *dev, struct sr_usb_dev_inst *usb)
+{
+    struct libusb_device_descriptor des;
+    struct libusb_device_handle *hdl = NULL;
+    uint8_t ports[8];
+    int pn;
+    unsigned char strdesc[64];
+
+    if (!dev || !usb)
+        return;
+
+    usb->usb_path[0] = '\0';
+    usb->serial[0] = '\0';
+
+    pn = libusb_get_port_numbers(dev, ports, (int)sizeof(ports));
+    if (pn > 0) {
+        size_t pos = (size_t)snprintf(usb->usb_path, sizeof(usb->usb_path),
+                                      "%u-", (unsigned)usb->bus);
+        for (int k = 0; k < pn && pos < sizeof(usb->usb_path) - 1; k++) {
+            pos += (size_t)snprintf(usb->usb_path + pos,
+                                    sizeof(usb->usb_path) - pos,
+                                    k == 0 ? "%u" : ".%u",
+                                    (unsigned)ports[k]);
+        }
+    } else {
+        snprintf(usb->usb_path, sizeof(usb->usb_path), "%u.%u",
+                 (unsigned)usb->bus, (unsigned)usb->address);
+    }
+
+    if (libusb_get_device_descriptor(dev, &des) == 0 && des.iSerialNumber > 0) {
+        if (libusb_open(dev, &hdl) == 0 && hdl) {
+            int len = libusb_get_string_descriptor_ascii(
+                hdl, des.iSerialNumber, strdesc, sizeof(strdesc) - 1);
+            if (len > 0) {
+                strdesc[len] = '\0';
+                snprintf(usb->serial, sizeof(usb->serial), "%s",
+                         (const char *)strdesc);
+            }
+            libusb_close(hdl);
+        }
+    }
+
+    if (usb->serial[0] == '\0')
+        snprintf(usb->serial, sizeof(usb->serial), "usb:%s", usb->usb_path);
+}
+
+static void dsl_usb_soft_stop(libusb_device_handle *hdl)
+{
+    struct ctl_wr_cmd wr_cmd;
+
+    if (!hdl)
+        return;
+
+    memset(&wr_cmd, 0, sizeof(wr_cmd));
+    wr_cmd.header.dest = DSL_CTL_STOP;
+    wr_cmd.header.size = 0;
+    (void)command_ctl_wr(hdl, wr_cmd);
+    (void)libusb_clear_halt(hdl, 2 | LIBUSB_ENDPOINT_OUT);
+    (void)libusb_clear_halt(hdl, 6 | LIBUSB_ENDPOINT_IN);
+}
+
 static int hw_dev_open(struct sr_dev_driver *di, struct sr_dev_inst *sdi)
 {
     (void)di;
@@ -361,8 +422,20 @@ static int hw_dev_open(struct sr_dev_driver *di, struct sr_dev_inst *sdi)
     rd_cmd.data = rd_cmd_data;
 
     if ((ret = command_ctl_rd(usb->devhdl, rd_cmd)) != SR_OK) {
+        dsl_usb_soft_stop(usb->devhdl);
+        g_usleep(50000);
+        ret = command_ctl_rd(usb->devhdl, rd_cmd);
+    }
+    if (ret != SR_OK) {
+        (void)libusb_reset_device(usb->devhdl);
+        g_usleep(100000);
+        ret = command_ctl_rd(usb->devhdl, rd_cmd);
+    }
+    if (ret != SR_OK) {
         sr_err("%s:%d, Failed to get firmware version.",
                 __func__, __LINE__);
+        libusb_close(usb->devhdl);
+        usb->devhdl = NULL;
         ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
         return ret;
     }
@@ -1239,11 +1312,15 @@ SR_PRIV int dsl_fpga_arm(const struct sr_dev_inst *sdi)
     rd_cmd.header.size = 1;
     rd_cmd_data = 0;
     rd_cmd.data = &rd_cmd_data;
-    while(1) {
+    for (i = 0; i < 200; i++) {
         if ((ret = command_ctl_rd(hdl, rd_cmd)) != SR_OK)
             return SR_ERR;
         if (rd_cmd_data & bmSYS_CLR)
             break;
+    }
+    if (!(rd_cmd_data & bmSYS_CLR)) {
+        sr_err("Timed out waiting for bmSYS_CLR.");
+        return SR_ERR;
     }
 
     // send bulk data
@@ -1890,20 +1967,47 @@ SR_PRIV int dsl_dev_open(struct sr_dev_driver *di, struct sr_dev_inst *sdi, gboo
     rd_cmd.data = &hw_info;
 
     if ((ret = command_ctl_rd(usb->devhdl, rd_cmd)) != SR_OK) {
+        dsl_usb_soft_stop(usb->devhdl);
+        g_usleep(50000);
+        ret = command_ctl_rd(usb->devhdl, rd_cmd);
+    }
+    if (ret != SR_OK) {
         sr_err("%s:%d, Failed to get hardware information.",
             __func__, __LINE__);
+        dsl_dev_close(sdi);
         ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
         return SR_ERR;
     }
     *fpga_done = (hw_info & bmFPGA_DONE) != 0;
 
     if (sdi->status == SR_ST_ACTIVE) {
+        if (*fpga_done) {
+            ret = dsl_wr_reg(sdi, CTR0_ADDR, bmNONE);
+            ret = dsl_hdl_version(sdi, &hw_info);
+            if (ret != SR_OK || hw_info != DSL_HDL_VERSION) {
+                dsl_usb_soft_stop(usb->devhdl);
+                g_usleep(50000);
+                (void)dsl_wr_reg(sdi, CTR0_ADDR, bmNONE);
+                ret = dsl_hdl_version(sdi, &hw_info);
+            }
+            if (ret != SR_OK) {
+                *fpga_done = FALSE;
+            } else if (hw_info != DSL_HDL_VERSION) {
+                sr_err("%s: HDL verison incompatible! device:%02X, target:%02X", __func__,
+                             hw_info, DSL_HDL_VERSION);
+                dsl_dev_close(sdi);
+                ds_set_last_error(SR_ERR_DEVICE_FIRMWARE_VERSION_LOW);
+                sdi->status = SR_ST_INCOMPATIBLE;
+                return SR_ERR;
+            }
+        }
         if (!(*fpga_done)) {
             char *fpga_bit;
             char *res_path = DS_RES_PATH;
 
             if (!(fpga_bit = g_try_malloc0(strlen(res_path)+strlen(devc->profile->fpga_bit33) + 5))) {
                 sr_err("fpag_bit path malloc error!");
+                dsl_dev_close(sdi);
                 return SR_ERR_MALLOC;
             }
             strcpy(fpga_bit, res_path);
@@ -1917,6 +2021,8 @@ SR_PRIV int dsl_dev_open(struct sr_dev_driver *di, struct sr_dev_inst *sdi, gboo
                 strcat(fpga_bit, devc->profile->fpga_bit50);
                 break;
             default:
+                g_free(fpga_bit);
+                dsl_dev_close(sdi);
                 return SR_ERR;
             }
 
@@ -1926,30 +2032,11 @@ SR_PRIV int dsl_dev_open(struct sr_dev_driver *di, struct sr_dev_inst *sdi, gboo
             if (ret != SR_OK) {
                 sr_err("%s:%d, Configure FPGA failed!",
                     __func__, __LINE__);
+                dsl_dev_close(sdi);
                 ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
                 return SR_ERR;
             }
-        }
-        else {
-            ret = dsl_wr_reg(sdi, CTR0_ADDR, bmNONE); // dessert clear
-            /* Check HDL version */
-            ret = dsl_hdl_version(sdi, &hw_info);
-
-            if ((ret != SR_OK)) {
-               sr_err("%s:%d, Failed to get FPGA bin version!",
-                        __func__, __LINE__);
-               ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
-               sdi->status = SR_ST_INACTIVE;
-               return SR_ERR;
-            }
-
-            if (hw_info != DSL_HDL_VERSION) {
-               sr_err("%s: HDL verison incompatible! device:%02X, target:%02X", __func__, 
-                            hw_info, DSL_HDL_VERSION);
-               ds_set_last_error(SR_ERR_DEVICE_FIRMWARE_VERSION_LOW);
-               sdi->status = SR_ST_INCOMPATIBLE;
-               return SR_ERR;
-            }
+            *fpga_done = TRUE;
         }
     }
 
@@ -1957,10 +2044,16 @@ SR_PRIV int dsl_dev_open(struct sr_dev_driver *di, struct sr_dev_inst *sdi, gboo
     uint16_t encryption[SECU_STEPS];
     ret = dsl_wr_reg(sdi, CTR0_ADDR, bmNONE); // dessert clear
     if (dsl_rd_nvm(sdi, (unsigned char *)encryption, SECU_EEP_ADDR, SECU_STEPS*2) != SR_OK) {
-        sr_err("%s:%d, Read EEPROM content failed!",
-            __func__, __LINE__);
-        ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
-        return SR_ERR;
+        dsl_usb_soft_stop(usb->devhdl);
+        g_usleep(50000);
+        (void)dsl_wr_reg(sdi, CTR0_ADDR, bmNONE);
+        if (dsl_rd_nvm(sdi, (unsigned char *)encryption, SECU_EEP_ADDR, SECU_STEPS*2) != SR_OK) {
+            sr_err("%s:%d, Read EEPROM content failed!",
+                __func__, __LINE__);
+            dsl_dev_close(sdi);
+            ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
+            return SR_ERR;
+        }
     }
 
     if (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_SECURITY) {
@@ -2065,7 +2158,7 @@ SR_PRIV int dsl_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_dat
         dsl_wr_reg(sdi, CTR0_ADDR, bmFORCE_RDY);
         sr_info("Send command:\"bmFORCE_RDY\"");
     }
-    else if (devc->status == DSL_FINISH) {
+    else if (devc->status == DSL_FINISH || devc->status == DSL_ERROR || devc->status == DSL_ABORT) {
         /* Stop GPIF acquisition */
         wr_cmd.header.dest = DSL_CTL_STOP;
         wr_cmd.header.size = 0;
@@ -2073,6 +2166,11 @@ SR_PRIV int dsl_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_dat
             sr_err("%s: Sent acquisition stop command failed!", __func__);
         else
             sr_info("%s: Sent acquisition stop command!", __func__);
+
+        if (devc->status != DSL_FINISH) {
+            (void)libusb_clear_halt(usb->devhdl, 2 | LIBUSB_ENDPOINT_OUT);
+            (void)libusb_clear_halt(usb->devhdl, 6 | LIBUSB_ENDPOINT_IN);
+        }
 
         /* check a real stop of FPGA status*/
 
@@ -2381,6 +2479,9 @@ static void receive_transfer(struct libusb_transfer *transfer)
     case LIBUSB_TRANSFER_COMPLETED:
     case LIBUSB_TRANSFER_TIMED_OUT: /* We may have received some data though. */
         break;
+    case LIBUSB_TRANSFER_CANCELLED:
+        devc->status = devc->abort ? DSL_STOP : DSL_ERROR;
+        break;
     default:
         devc->status = DSL_ERROR;
         break;
@@ -2615,6 +2716,19 @@ SR_PRIV int dsl_start_transfers(const struct sr_dev_inst *sdi)
     }
 
     return SR_OK;
+}
+
+SR_PRIV void dsl_cancel_transfers(struct DSL_context *devc)
+{
+    unsigned int i;
+
+    if (!devc || !devc->transfers)
+        return;
+
+    for (i = 0; i < devc->num_transfers; i++) {
+        if (devc->transfers[i])
+            (void)libusb_cancel_transfer(devc->transfers[i]);
+    }
 }
 
 

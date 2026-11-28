@@ -336,6 +336,65 @@ SR_API int ds_get_device_list(struct ds_device_base_info **out_list, int *out_co
 	return SR_OK;
 }
 
+SR_API int ds_get_device_scan_list(struct ds_device_scan_info **out_list, int *out_count)
+{
+	int num;
+	struct ds_device_scan_info *p = NULL;
+	GSList *l;
+	struct sr_dev_inst *dev;
+	void *buf = NULL;
+
+	if (out_list == NULL)
+		return SR_ERR_ARG;
+	*out_list = NULL;
+	if (out_count)
+		*out_count = 0;
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+
+	num = g_slist_length(lib_ctx.device_list);
+	if (num == 0) {
+		pthread_mutex_unlock(&lib_ctx.mutext);
+		return SR_OK;
+	}
+
+	buf = g_try_malloc0(sizeof(struct ds_device_scan_info) * (num + 1));
+	if (buf == NULL) {
+		sr_err("%s,ERROR:failed to alloc memory.", __func__);
+		pthread_mutex_unlock(&lib_ctx.mutext);
+		return SR_ERR_MALLOC;
+	}
+
+	p = (struct ds_device_scan_info *)buf;
+
+	for (l = lib_ctx.device_list; l; l = l->next) {
+		dev = l->data;
+		p->handle = dev->handle;
+		p->dev_type = dev->dev_type;
+		if (dev->name)
+			strncpy(p->name, (const char *)dev->name, sizeof(p->name) - 1);
+		if (dev->driver && dev->driver->name)
+			strncpy(p->driver_name, dev->driver->name, sizeof(p->driver_name) - 1);
+		if (dev->dev_type == DEV_TYPE_USB && dev->conn) {
+			struct sr_usb_dev_inst *usb = (struct sr_usb_dev_inst *)dev->conn;
+			p->bus = usb->bus;
+			p->address = usb->address;
+			snprintf(p->conn, sizeof(p->conn), "%u.%u", usb->bus, usb->address);
+			strncpy(p->usb_path, usb->usb_path, sizeof(p->usb_path) - 1);
+			strncpy(p->serial, usb->serial, sizeof(p->serial) - 1);
+		}
+		p++;
+	}
+
+	if (out_count)
+		*out_count = num;
+
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	*out_list = (struct ds_device_scan_info *)buf;
+	return SR_OK;
+}
+
 /**
  * Active a device.
  */

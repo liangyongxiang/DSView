@@ -1235,6 +1235,8 @@ struct DSL_context {
     gboolean overflow;
     int bw_limit;
     int empty_poll_count;
+    int64_t last_idle_check_us;
+    int64_t abort_start_us;
 
     int is_loop;
 };
@@ -1439,6 +1441,8 @@ SR_PRIV int dsl_dev_status_get(const struct sr_dev_inst *sdi, struct sr_status *
 
 SR_PRIV unsigned int dsl_get_timeout(const struct sr_dev_inst *sdi);
 SR_PRIV int dsl_start_transfers(const struct sr_dev_inst *sdi);
+SR_PRIV void dsl_cancel_transfers(struct DSL_context *devc);
+SR_PRIV void dsl_usb_fill_identity(libusb_device *dev, struct sr_usb_dev_inst *usb);
 SR_PRIV int dsl_header_size(const struct DSL_context *devc);
 
 SR_PRIV int dsl_destroy_device(struct sr_dev_inst *sdi);

@@ -374,7 +374,7 @@ static int _sr_session_source_add(GPollFD *pollfd, int timeout,
 	session->pollfds = new_pollfds;
 	session->sources = new_sources;
 
-	if (timeout != session->source_timeout && timeout > 0
+	if (timeout != session->source_timeout && timeout >= 0
 	    && (session->source_timeout == -1 || timeout < session->source_timeout))
 		session->source_timeout = timeout;
 
