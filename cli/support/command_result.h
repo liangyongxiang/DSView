@@ -46,6 +46,8 @@ struct cli_capture_result {
 	uint64_t duration_ms;
 	const char *started_at;
 	uint64_t started_at_ms;
+	gboolean file_written;
+	gboolean complete;
 };
 
 struct cli_export_result {

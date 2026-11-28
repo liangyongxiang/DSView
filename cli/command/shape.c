@@ -96,7 +96,7 @@ static int unsupported_for_scan(const struct cli_option_state *opts)
 	       has_text(opts->time) || opts->decode_outputs ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
 	       has_text(opts->decode_start) || has_text(opts->decode_end) ||
-	       opts->show || opts->gets || opts->set;
+	       opts->show || opts->gets || opts->set || opts->json_events;
 }
 
 static int unsupported_for_show(const struct cli_option_state *opts)
@@ -107,7 +107,7 @@ static int unsupported_for_show(const struct cli_option_state *opts)
 	       has_text(opts->time) || opts->decode_outputs ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
 	       has_text(opts->decode_start) || has_text(opts->decode_end) ||
-	       opts->scan_devs || opts->gets || opts->set;
+	       opts->scan_devs || opts->gets || opts->set || opts->json_events;
 }
 
 static int unsupported_for_get(const struct cli_option_state *opts)
@@ -118,7 +118,7 @@ static int unsupported_for_get(const struct cli_option_state *opts)
 	       has_text(opts->time) || opts->decode_outputs ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
 	       has_text(opts->decode_start) || has_text(opts->decode_end) ||
-	       opts->scan_devs || opts->show || opts->set;
+	       opts->scan_devs || opts->show || opts->set || opts->json_events;
 }
 
 static int unsupported_for_set(const struct cli_option_state *opts)
@@ -129,7 +129,7 @@ static int unsupported_for_set(const struct cli_option_state *opts)
 	       has_text(opts->time) || opts->decode_outputs ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
 	       has_text(opts->decode_start) || has_text(opts->decode_end) ||
-	       opts->scan_devs || opts->show || opts->gets;
+	       opts->scan_devs || opts->show || opts->gets || opts->json_events;
 }
 
 static int unsupported_for_live_capture(const struct cli_option_state *opts)
@@ -153,7 +153,8 @@ static int unsupported_for_offline_export(const struct cli_option_state *opts)
 	       has_text(opts->time) || opts->pd_stacks || opts->decode_outputs ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
 	       has_text(opts->decode_start) || has_text(opts->decode_end) ||
-	       opts->scan_devs || opts->show || opts->gets || opts->set;
+	       opts->scan_devs || opts->show || opts->gets || opts->set ||
+	       opts->json_events;
 }
 
 static int unsupported_for_offline_decode(const struct cli_option_state *opts)
@@ -162,7 +163,8 @@ static int unsupported_for_offline_decode(const struct cli_option_state *opts)
 	       has_text(opts->time) || has_text(opts->channels) ||
 	       has_text(opts->output_file) || has_text(opts->output_format) ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
-	       opts->scan_devs || opts->show || opts->gets || opts->set;
+	       opts->scan_devs || opts->show || opts->gets || opts->set ||
+	       opts->json_events;
 }
 
 void cli_command_shape_init(struct cli_command_shape *shape)
@@ -237,6 +239,7 @@ int cli_command_shape_build(struct cli_command_shape *shape,
 	shape->config_count = strv_length_nullable(opts->configs);
 	shape->pd_stack_count = strv_length_nullable(opts->pd_stacks);
 	shape->decode_output_count = strv_length_nullable(opts->decode_outputs);
+	shape->json_events = opts->json_events;
 
 	if (normalize_optional_path(shape, opts->json_file,
 				    &shape->owned_json_file, &shape->json_file,

@@ -465,6 +465,124 @@ class ContractHarness:
         assert_true("scan mode cannot be mixed" in scan_mix_obj["error"], "scan/capture mix error text mismatch")
         self.record_pass("scan_with_capture_option")
 
+        events_dsl = self.cases_dir / "events.dsl"
+        events_json = self.cases_dir / "events.json"
+        events_case = self.invoke_cli_case(
+            "capture_json_events",
+            [
+                "-d", "virtual-demo",
+                "-c", "samplerate=1M",
+                "--samples", "65536",
+                "-C", "0-3",
+                "-O", "dsl",
+                "-o", str(events_dsl),
+                "--json", str(events_json),
+                "--json-events",
+            ],
+        )
+        assert_equal(0, events_case["exit_code"], "json-events capture should succeed")
+        assert_file_exists(events_dsl)
+        event_lines = [line for line in get_text(events_case["stdout_path"]).splitlines() if line.strip()]
+        parsed_events = [json.loads(line) for line in event_lines]
+        assert_equal(["armed", "sampling-started", "done"], [ev["event"] for ev in parsed_events], "json-events sequence mismatch")
+        prev_mono = 0
+        for ev in parsed_events:
+            assert_true(isinstance(ev.get("ts"), str) and ev["ts"].endswith("Z"), "event missing UTC ts")
+            assert_true(int(ev.get("epoch_ms", 0)) > 0, "event missing epoch_ms")
+            assert_true(int(ev.get("mono_us", 0)) >= prev_mono, "event mono_us should be monotonic")
+            prev_mono = int(ev["mono_us"])
+        done_ev = parsed_events[-1]
+        assert_true(done_ev["success"], "done event should report success")
+        assert_equal("duration_reached", done_ev["stop_reason"], "done event stop_reason mismatch")
+        assert_true(int(done_ev["samples"]) > 0, "done event should report samples")
+        assert_equal(str(events_dsl), done_ev["file"], "done event file mismatch")
+        assert_true(done_ev["file_written"] and done_ev["complete"], "done event should report complete flush")
+        self.record_pass("capture_json_events")
+
+        stdin_dsl = self.cases_dir / "stdin_ctrl.dsl"
+        stdin_json = self.cases_dir / "stdin_ctrl.json"
+        stdin_stdout_path = self.logs_dir / "capture_stdin_status_and_stop.stdout.txt"
+        stdin_stderr_path = self.logs_dir / "capture_stdin_status_and_stop.stderr.txt"
+        proc = subprocess.Popen(
+            [
+                str(self.binary_path),
+                "-d", "virtual-demo",
+                "-c", "samplerate=1M",
+                "--time", "10s",
+                "-C", "0-3",
+                "-O", "dsl",
+                "-o", str(stdin_dsl),
+                "--json", str(stdin_json),
+                "--json-events",
+            ],
+            cwd=str(self.repo_root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        ctrl_lines = []
+        seen_events = []
+        status_ev = None
+        done_ctrl_ev = None
+        try:
+            for raw in proc.stdout:
+                ctrl_lines.append(raw)
+                ev = json.loads(raw)
+                seen_events.append(ev["event"])
+                if ev["event"] == "sampling-started":
+                    proc.stdin.write("status\n")
+                    proc.stdin.flush()
+                elif ev["event"] == "status":
+                    status_ev = ev
+                    proc.stdin.write("stop\n")
+                    proc.stdin.flush()
+                elif ev["event"] == "done":
+                    done_ctrl_ev = ev
+                    break
+            proc.stdin.close()
+            rest_out, err_out = proc.communicate(timeout=30)
+            if rest_out:
+                ctrl_lines.append(rest_out)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        stdin_stdout_path.write_text("".join(ctrl_lines), encoding="utf-8")
+        stdin_stderr_path.write_text(err_out or "", encoding="utf-8")
+        assert_equal(0, proc.returncode, "stdin status+stop capture should exit 0")
+        assert_file_exists(stdin_dsl)
+        assert_equal(["armed", "sampling-started", "status", "done"], seen_events, "stdin status+stop event order mismatch")
+        assert_true(status_ev is not None and status_ev["state"] in ("sampling", "stopping"), "status state mismatch")
+        assert_true(int(status_ev["samples"]) >= 0, "status samples missing")
+        assert_true(done_ctrl_ev is not None and done_ctrl_ev["stop_reason"] == "user_stop", "stdin stop_reason mismatch")
+        assert_true(done_ctrl_ev["file_written"] and done_ctrl_ev["complete"], "stdin stop should flush completely")
+        self.record_pass("capture_stdin_status_and_stop")
+
+        err_events_json = self.cases_dir / "events_err.json"
+        err_events = self.invoke_cli_case(
+            "capture_json_events_error",
+            [
+                "-d", "missing-driver",
+                "-O", "dsl",
+                "-o", str(self.cases_dir / "never.dsl"),
+                "--json", str(err_events_json),
+                "--json-events",
+            ],
+        )
+        assert_true(err_events["exit_code"] != 0, "missing-driver json-events capture should fail")
+        err_lines = [line for line in get_text(err_events["stdout_path"]).splitlines() if line.strip()]
+        assert_equal(1, len(err_lines), "upfront error in json-events mode should emit one done event")
+        err_done = json.loads(err_lines[0])
+        assert_equal("done", err_done["event"], "error event name mismatch")
+        assert_true(not err_done["success"] and err_done["stop_reason"] == "error", "error event status mismatch")
+        assert_true(not err_done["file_written"] and not err_done["complete"], "error event flush flags mismatch")
+        assert_true(bool(err_done.get("error")), "error event should include error message")
+        self.record_pass("capture_json_events_error")
+
         self.print_summary()
 
 

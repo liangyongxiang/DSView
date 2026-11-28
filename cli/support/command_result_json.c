@@ -272,6 +272,12 @@ static struct cli_support_json_value *build_capture_result_value(
 	if (result && result->started_at_ms > 0)
 		cli_support_json_object_set_uint64(json, "started_at_ms",
 						   result->started_at_ms);
+	if (result) {
+		cli_support_json_object_set_bool(json, "file_written",
+						 result->file_written);
+		cli_support_json_object_set_bool(json, "complete",
+						 result->complete);
+	}
 	return json;
 }
 

@@ -13,6 +13,7 @@
 #include "device_selected.h"
 #include "srzip_session_conversion.h"
 #include "session_timeout.h"
+#include "capture_events.h"
 #include "waveform_archive_output.h"
 #include "waveform_session.h"
 
@@ -35,6 +36,11 @@ struct capture_runtime_state {
 	volatile int overflow;
 	volatile int sampling_started;
 	volatile int archive_write_error;
+	enum cli_waveform_source_kind source_kind;
+	enum cli_capture_lifecycle_state state;
+	gboolean json_events;
+	uint64_t samplerate;
+	const char *output_file;
 	uint64_t sample_bytes;
 	int unitsize;
 	uint64_t limit_samples;
@@ -49,6 +55,8 @@ struct capture_runtime_state {
 	size_t batch_buf_cap;
 	char started_at[40];
 	uint64_t started_at_ms;
+	uint64_t armed_mono_us;
+	uint64_t started_mono_us;
 };
 
 struct capture_callback_bridge {
@@ -63,9 +71,21 @@ enum {
 };
 
 static pthread_mutex_t capture_bridge_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t stdout_emit_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct capture_callback_bridge capture_bridge = {
 	.stream_mode = CLI_STREAM_CAPTURE,
 };
+
+static void emit_stdout_line(const char *line)
+{
+	if (!line)
+		return;
+	pthread_mutex_lock(&stdout_emit_mutex);
+	fputs(line, stdout);
+	fputc('\n', stdout);
+	fflush(stdout);
+	pthread_mutex_unlock(&stdout_emit_mutex);
+}
 
 const char *cli_waveform_session_stop_reason_name(
 	enum cli_capture_stop_reason reason)
@@ -113,39 +133,59 @@ static uint64_t samples_to_duration_ms(uint64_t sample_count,
 	       ((sample_count % samplerate) * 1000ULL) / samplerate;
 }
 
-static void format_utc_timestamp_ms(char *buf, size_t buf_sz,
-				    uint64_t *epoch_ms_out)
-{
-	gint64 real_us = g_get_real_time();
-	time_t secs = (time_t)(real_us / 1000000LL);
-	int ms = (int)((real_us % 1000000LL) / 1000LL);
-	struct tm tm_utc;
-
-	if (ms < 0)
-		ms = 0;
-	if (epoch_ms_out)
-		*epoch_ms_out = real_us > 0 ? (uint64_t)(real_us / 1000LL) : 0ULL;
-
-	memset(&tm_utc, 0, sizeof(tm_utc));
-#ifdef _WIN32
-	gmtime_s(&tm_utc, &secs);
-#else
-	gmtime_r(&secs, &tm_utc);
-#endif
-	snprintf(buf, buf_sz, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
-		 tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
-		 tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, ms);
-}
-
 static volatile int stdin_watcher_stop = 0;
 static GThread *stdin_watcher_thread = NULL;
 
-static int stdin_line_requests_stop(char *line)
+static void emit_status_snapshot(void)
 {
-	char *trimmed = g_strstrip(line);
+	struct cli_capture_timestamp stamp;
+	enum cli_capture_lifecycle_state state = CLI_CAPTURE_STATE_DONE;
+	uint64_t samples = 0;
+	uint64_t samplerate = 0;
+	uint64_t duration_ms = 0;
+	char *json_line;
 
-	return g_ascii_strcasecmp(trimmed, "stop") == 0 ||
-	       g_ascii_strcasecmp(trimmed, "quit") == 0;
+	cli_capture_timestamp_now(&stamp);
+	pthread_mutex_lock(&capture_bridge_mutex);
+	if (capture_bridge.runtime) {
+		struct capture_runtime_state *rt = capture_bridge.runtime;
+
+		pthread_mutex_lock(&rt->mutex);
+		state = rt->state;
+		samplerate = rt->samplerate;
+		samples = rt->unitsize > 0 ?
+			rt->sample_bytes / (uint64_t)rt->unitsize : 0ULL;
+		pthread_mutex_unlock(&rt->mutex);
+	}
+	pthread_mutex_unlock(&capture_bridge_mutex);
+
+	duration_ms = samples_to_duration_ms(samples, samplerate);
+	json_line = cli_capture_format_status_json(&stamp, state, samples,
+						   samplerate, duration_ms);
+	emit_stdout_line(json_line);
+	g_free(json_line);
+}
+
+static void handle_stdin_line(const char *line)
+{
+	enum cli_stdin_control_cmd cmd = cli_capture_parse_stdin_command(line);
+
+	if (cmd == CLI_STDIN_CMD_STATUS) {
+		emit_status_snapshot();
+	} else if (cmd == CLI_STDIN_CMD_STOP) {
+		pthread_mutex_lock(&capture_bridge_mutex);
+		if (capture_bridge.runtime) {
+			struct capture_runtime_state *rt = capture_bridge.runtime;
+
+			pthread_mutex_lock(&rt->mutex);
+			if (rt->state == CLI_CAPTURE_STATE_ARMED ||
+			    rt->state == CLI_CAPTURE_STATE_SAMPLING)
+				rt->state = CLI_CAPTURE_STATE_STOPPING;
+			pthread_mutex_unlock(&rt->mutex);
+		}
+		pthread_mutex_unlock(&capture_bridge_mutex);
+		cli_command_request_user_stop();
+	}
 }
 
 static gpointer stdin_stop_watcher_proc(gpointer data)
@@ -182,12 +222,11 @@ static gpointer stdin_stop_watcher_proc(gpointer data)
 				if (!ReadFile(h, &ch, 1, &nread, NULL) || nread == 0)
 					break;
 				if (ch == '\n' || ch == '\r') {
-					line[len] = '\0';
-					if (len > 0 && stdin_line_requests_stop(line)) {
-						cli_command_request_user_stop();
-						break;
+					if (len > 0) {
+						line[len] = '\0';
+						handle_stdin_line(line);
+						len = 0;
 					}
-					len = 0;
 				} else if (len + 1 < sizeof(line)) {
 					line[len++] = ch;
 				}
@@ -208,12 +247,11 @@ static gpointer stdin_stop_watcher_proc(gpointer data)
 					char ch = rec.Event.KeyEvent.uChar.AsciiChar;
 
 					if (ch == '\r' || ch == '\n') {
-						line[len] = '\0';
-						if (len > 0 && stdin_line_requests_stop(line)) {
-							cli_command_request_user_stop();
-							break;
+						if (len > 0) {
+							line[len] = '\0';
+							handle_stdin_line(line);
+							len = 0;
 						}
-						len = 0;
 					} else if (ch >= 0x20 && len + 1 < sizeof(line)) {
 						line[len++] = ch;
 					}
@@ -225,12 +263,11 @@ static gpointer stdin_stop_watcher_proc(gpointer data)
 				if (!ReadFile(h, &ch, 1, &nread, NULL) || nread == 0)
 					break;
 				if (ch == '\n' || ch == '\r') {
-					line[len] = '\0';
-					if (len > 0 && stdin_line_requests_stop(line)) {
-						cli_command_request_user_stop();
-						break;
+					if (len > 0) {
+						line[len] = '\0';
+						handle_stdin_line(line);
+						len = 0;
 					}
-					len = 0;
 				} else if (len + 1 < sizeof(line)) {
 					line[len++] = ch;
 				}
@@ -260,12 +297,11 @@ static gpointer stdin_stop_watcher_proc(gpointer data)
 		if (nread <= 0)
 			break;
 		if (ch == '\n' || ch == '\r') {
-			line[len] = '\0';
-			if (len > 0 && stdin_line_requests_stop(line)) {
-				cli_command_request_user_stop();
-				break;
+			if (len > 0) {
+				line[len] = '\0';
+				handle_stdin_line(line);
+				len = 0;
 			}
-			len = 0;
 		} else if (len + 1 < sizeof(line)) {
 			line[len++] = ch;
 		}
@@ -273,8 +309,7 @@ static gpointer stdin_stop_watcher_proc(gpointer data)
 #endif
 	if (len > 0 && !g_atomic_int_get(&stdin_watcher_stop)) {
 		line[len] = '\0';
-		if (stdin_line_requests_stop(line))
-			cli_command_request_user_stop();
+		handle_stdin_line(line);
 	}
 	return NULL;
 }
@@ -314,6 +349,48 @@ static int write_command_error(const char *path, const char *command,
 	return 1;
 }
 
+static void emit_done_event_json(gboolean success,
+				 const char *stop_reason,
+				 uint64_t n_samples,
+				 uint64_t samplerate,
+				 uint64_t duration_ms,
+				 const char *written_file,
+				 gboolean file_written,
+				 gboolean complete,
+				 const char *error_text)
+{
+	struct cli_capture_timestamp stamp;
+	struct cli_capture_done_event_info info;
+	char *line;
+
+	cli_capture_timestamp_now(&stamp);
+	memset(&info, 0, sizeof(info));
+	info.success = success;
+	info.stop_reason = stop_reason ? stop_reason : "error";
+	info.samples = n_samples;
+	info.samplerate = samplerate;
+	info.duration_ms = duration_ms;
+	info.file = written_file ? written_file : "";
+	info.file_written = file_written;
+	info.complete = complete;
+	info.error_text = error_text;
+	line = cli_capture_format_done_json(&stamp, &info);
+	emit_stdout_line(line);
+	g_free(line);
+}
+
+static int write_live_command_error(const char *path, const char *command,
+				    gboolean json_events,
+				    const char *error_text)
+{
+	const char *err = error_text ? error_text : "command failed";
+
+	if (json_events)
+		emit_done_event_json(FALSE, "error", 0ULL, 0ULL, 0ULL,
+				     "", FALSE, FALSE, err);
+	return write_command_error(path, command, err);
+}
+
 static void write_capture_outcome(const char *json_path, const char *meta_file,
 				  const char *format_id,
 				  const char *output_file,
@@ -321,6 +398,7 @@ static void write_capture_outcome(const char *json_path, const char *meta_file,
 				  uint64_t samplerate, int unitsize,
 				  const struct cli_waveform_session_result *session_result,
 				  gboolean success,
+				  gboolean json_events,
 				  const char *error_text)
 {
 	struct cli_capture_result capture_result;
@@ -328,28 +406,38 @@ static void write_capture_outcome(const char *json_path, const char *meta_file,
 		session_result ? session_result->stop_reason : CLI_STOP_REASON_ERROR);
 	uint64_t n_samples = session_result ? session_result->sample_count : 0ULL;
 	uint64_t duration_ms = samples_to_duration_ms(n_samples, samplerate);
-	const char *written_file = (session_result && session_result->file_written) ?
-		output_file : "";
+	gboolean file_written = session_result && session_result->file_written;
+	gboolean complete = success && file_written;
+	const char *written_file = file_written ? output_file : "";
 
-	if (session_result && session_result->file_written &&
-	    meta_file && *meta_file)
+	if (file_written && meta_file && *meta_file)
 		cli_waveform_archive_write_metadata(LOGIC, channel_state,
 						    meta_file, samplerate,
 						    n_samples, unitsize);
 
-	if (success) {
-		printf("Captured %llu logic samples to %s\n",
-		       (unsigned long long)n_samples, output_file);
-		if (meta_file && *meta_file)
-			printf("Metadata: %s\n", meta_file);
+	if (json_events) {
+		emit_done_event_json(success, reason_name, n_samples, samplerate,
+				     duration_ms, written_file, file_written,
+				     complete, error_text);
+	} else {
+		pthread_mutex_lock(&stdout_emit_mutex);
+		if (success) {
+			printf("Captured %llu logic samples to %s\n",
+			       (unsigned long long)n_samples, output_file);
+			if (meta_file && *meta_file)
+				printf("Metadata: %s\n", meta_file);
+		}
+		printf("[CAPTURE] done stop_reason=%s samples=%llu samplerate=%llu duration_ms=%llu file=%s file_written=%s complete=%s\n",
+		       reason_name,
+		       (unsigned long long)n_samples,
+		       (unsigned long long)samplerate,
+		       (unsigned long long)duration_ms,
+		       written_file ? written_file : "",
+		       file_written ? "true" : "false",
+		       complete ? "true" : "false");
+		fflush(stdout);
+		pthread_mutex_unlock(&stdout_emit_mutex);
 	}
-	printf("[CAPTURE] done stop_reason=%s samples=%llu samplerate=%llu duration_ms=%llu file=%s\n",
-	       reason_name,
-	       (unsigned long long)n_samples,
-	       (unsigned long long)samplerate,
-	       (unsigned long long)duration_ms,
-	       written_file ? written_file : "");
-	fflush(stdout);
 
 	memset(&capture_result, 0, sizeof(capture_result));
 	capture_result.mode = "logic";
@@ -358,14 +446,15 @@ static void write_capture_outcome(const char *json_path, const char *meta_file,
 	capture_result.samplerate = samplerate;
 	capture_result.unitsize = unitsize;
 	capture_result.file = written_file;
-	capture_result.meta = (session_result && session_result->file_written) ?
-		meta_file : NULL;
+	capture_result.meta = file_written ? meta_file : NULL;
 	capture_result.stop_reason = reason_name;
 	capture_result.duration_ms = duration_ms;
 	capture_result.started_at = (session_result && session_result->started_at[0]) ?
 		session_result->started_at : NULL;
 	capture_result.started_at_ms = session_result ?
 		session_result->started_at_ms : 0ULL;
+	capture_result.file_written = file_written;
+	capture_result.complete = complete;
 	cli_support_command_result_write_capture_result_json(
 		json_path, success, &capture_result, error_text);
 }
@@ -401,6 +490,11 @@ static void capture_state_reset_runtime(struct capture_runtime_state *state)
 	state->overflow = 0;
 	state->sampling_started = 0;
 	state->archive_write_error = 0;
+	state->source_kind = CLI_WAVEFORM_SOURCE_LIVE_CAPTURE;
+	state->state = CLI_CAPTURE_STATE_ARMED;
+	state->json_events = FALSE;
+	state->samplerate = 0;
+	state->output_file = NULL;
 	state->sample_bytes = 0;
 	state->unitsize = 2;
 	state->limit_samples = 0;
@@ -411,6 +505,8 @@ static void capture_state_reset_runtime(struct capture_runtime_state *state)
 	state->active_count = 0;
 	state->started_at[0] = '\0';
 	state->started_at_ms = 0;
+	state->armed_mono_us = 0;
+	state->started_mono_us = 0;
 }
 
 static void capture_state_destroy(struct capture_runtime_state *state)
@@ -564,15 +660,16 @@ static int emit_logic_payload(struct capture_runtime_state *runtime,
 
 	ret = cli_waveform_archive_write_logic(archive, data, emit_len, unitsize);
 	if (ret == SR_OK) {
+		pthread_mutex_lock(&runtime->mutex);
 		runtime->sample_bytes += emit_len;
 		if (runtime->limit_samples > 0 &&
 		    runtime->sample_bytes >=
 			runtime->limit_samples * (uint64_t)unitsize) {
-			pthread_mutex_lock(&runtime->mutex);
 			runtime->done = 1;
+			runtime->state = CLI_CAPTURE_STATE_STOPPING;
 			pthread_cond_signal(&runtime->cond);
-			pthread_mutex_unlock(&runtime->mutex);
 		}
+		pthread_mutex_unlock(&runtime->mutex);
 	}
 	return ret;
 }
@@ -706,6 +803,93 @@ static void cross_to_parallel(struct capture_runtime_state *runtime,
 	}
 }
 
+static void emit_armed_event(struct capture_runtime_state *runtime)
+{
+	struct cli_capture_timestamp stamp;
+	uint64_t samplerate;
+	int hw_nch;
+	const char *output_file;
+	gboolean json_events;
+
+	if (!runtime || runtime->source_kind != CLI_WAVEFORM_SOURCE_LIVE_CAPTURE)
+		return;
+
+	cli_capture_timestamp_now(&stamp);
+	pthread_mutex_lock(&runtime->mutex);
+	if (runtime->armed_mono_us != 0) {
+		pthread_mutex_unlock(&runtime->mutex);
+		return;
+	}
+	runtime->armed_mono_us = stamp.mono_us;
+	runtime->state = CLI_CAPTURE_STATE_ARMED;
+	samplerate = runtime->samplerate;
+	hw_nch = runtime->hw_nch;
+	output_file = runtime->output_file;
+	json_events = runtime->json_events;
+	pthread_mutex_unlock(&runtime->mutex);
+
+	if (json_events) {
+		char *line = cli_capture_format_armed_json(&stamp, samplerate,
+							   hw_nch, output_file);
+		emit_stdout_line(line);
+		g_free(line);
+	} else {
+		char buf[192];
+
+		snprintf(buf, sizeof(buf),
+			 "[CAPTURE] armed ts=%s epoch_ms=%llu mono_ms=%llu",
+			 stamp.ts,
+			 (unsigned long long)stamp.epoch_ms,
+			 (unsigned long long)stamp.mono_ms);
+		emit_stdout_line(buf);
+	}
+}
+
+static void emit_sampling_started_event(struct capture_runtime_state *runtime)
+{
+	struct cli_capture_timestamp stamp;
+	uint64_t samplerate;
+	int hw_nch;
+	gboolean json_events;
+
+	if (!runtime || runtime->source_kind != CLI_WAVEFORM_SOURCE_LIVE_CAPTURE)
+		return;
+
+	cli_capture_timestamp_now(&stamp);
+	pthread_mutex_lock(&runtime->mutex);
+	if (runtime->sampling_started) {
+		pthread_mutex_unlock(&runtime->mutex);
+		return;
+	}
+	snprintf(runtime->started_at, sizeof(runtime->started_at), "%s", stamp.ts);
+	runtime->started_at_ms = stamp.epoch_ms;
+	runtime->started_mono_us = stamp.mono_us;
+	runtime->sampling_started = 1;
+	if (runtime->state == CLI_CAPTURE_STATE_ARMED)
+		runtime->state = CLI_CAPTURE_STATE_SAMPLING;
+	samplerate = runtime->samplerate;
+	hw_nch = runtime->hw_nch;
+	json_events = runtime->json_events;
+	pthread_cond_signal(&runtime->cond);
+	pthread_mutex_unlock(&runtime->mutex);
+
+	if (json_events) {
+		char *line = cli_capture_format_started_json(&stamp, samplerate,
+							     hw_nch);
+		emit_stdout_line(line);
+		g_free(line);
+	} else {
+		char buf[192];
+
+		snprintf(buf, sizeof(buf),
+			 "[CAPTURE] sampling-started ts=%s epoch_ms=%llu mono_ms=%llu",
+			 stamp.ts,
+			 (unsigned long long)stamp.epoch_ms,
+			 (unsigned long long)stamp.mono_ms);
+		emit_stdout_line(buf);
+	}
+}
+
 static void capture_datafeed_callback(const struct sr_dev_inst *sdi,
 				      struct capture_runtime_state *runtime,
 				      struct cli_waveform_archive *archive,
@@ -715,25 +899,13 @@ static void capture_datafeed_callback(const struct sr_dev_inst *sdi,
 	    runtime->channel_state;
 
 	(void)sdi;
-	if (packet->type == SR_DF_HEADER) {
-		char ts_buf[40];
-		uint64_t epoch_ms = 0;
-
-		format_utc_timestamp_ms(ts_buf, sizeof(ts_buf), &epoch_ms);
-		pthread_mutex_lock(&runtime->mutex);
-		snprintf(runtime->started_at, sizeof(runtime->started_at), "%s", ts_buf);
-		runtime->started_at_ms = epoch_ms;
-		runtime->sampling_started = 1;
-		pthread_cond_signal(&runtime->cond);
-		pthread_mutex_unlock(&runtime->mutex);
-		printf("[CAPTURE] sampling-started ts=%s epoch_ms=%llu\n",
-		       ts_buf, (unsigned long long)epoch_ms);
-		fflush(stdout);
-	}
+	if (packet->type == SR_DF_HEADER)
+		emit_sampling_started_event(runtime);
 	if (packet->type == SR_DF_OVERFLOW) {
 		pthread_mutex_lock(&runtime->mutex);
 		runtime->overflow = 1;
 		runtime->done = 1;
+		runtime->state = CLI_CAPTURE_STATE_STOPPING;
 		pthread_cond_signal(&runtime->cond);
 		pthread_mutex_unlock(&runtime->mutex);
 		return;
@@ -826,6 +998,11 @@ static void capture_datafeed_callback(const struct sr_dev_inst *sdi,
 
 void cli_waveform_session_event_callback(int event)
 {
+	if (event == DS_EV_COLLECT_TASK_START && capture_bridge.runtime)
+		emit_armed_event(capture_bridge.runtime);
+	else if (event == DS_EV_DEVICE_RUNNING && capture_bridge.runtime)
+		emit_sampling_started_event(capture_bridge.runtime);
+
 	if (capture_bridge.stream_mode == CLI_STREAM_DECODE) {
 		cli_decode_runtime_on_event(capture_bridge.decode_runtime, event);
 		return;
@@ -841,6 +1018,9 @@ void cli_waveform_session_datafeed_callback(
 	const struct sr_dev_inst *sdi,
 	const struct sr_datafeed_packet *packet)
 {
+	if (packet && packet->type == SR_DF_HEADER && capture_bridge.runtime)
+		emit_sampling_started_event(capture_bridge.runtime);
+
 	if (capture_bridge.stream_mode == CLI_STREAM_DECODE) {
 		cli_decode_runtime_on_datafeed(capture_bridge.decode_runtime,
 					 sdi, packet);
@@ -896,6 +1076,7 @@ static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 		if (!stop_requested &&
 		    source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE &&
 		    cli_command_user_stop_requested()) {
+			runtime->state = CLI_CAPTURE_STATE_STOPPING;
 			pthread_mutex_unlock(&runtime->mutex);
 			ds_stop_collect();
 			pthread_mutex_lock(&runtime->mutex);
@@ -909,6 +1090,7 @@ static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 
 		if (use_wall_deadline && wall_deadline_armed && !stop_requested &&
 		    timespec_cmp(&now, &wall_deadline) >= 0) {
+			runtime->state = CLI_CAPTURE_STATE_STOPPING;
 			pthread_mutex_unlock(&runtime->mutex);
 			ds_stop_collect();
 			pthread_mutex_lock(&runtime->mutex);
@@ -1000,6 +1182,11 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 
 	capture_state_init(runtime);
 	runtime_inited = 1;
+	runtime->source_kind = request->source_kind;
+	runtime->state = CLI_CAPTURE_STATE_ARMED;
+	runtime->json_events = request->json_events;
+	runtime->samplerate = request->samplerate;
+	runtime->output_file = request->output_file;
 	runtime->channel_state = request->channel_state;
 	runtime->limit_samples = request->limit_samples;
 	runtime->unitsize = request->unitsize;
@@ -1051,6 +1238,7 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 				  request->stream_mode, request->samplerate,
 				  request->limit_samples, request->time_msec,
 				  &stop_collect_called);
+	runtime->state = CLI_CAPTURE_STATE_STOPPING;
 	pthread_mutex_unlock(&runtime->mutex);
 	mutex_locked = 0;
 
@@ -1058,22 +1246,15 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 		ds_stop_collect();
 	collect_started = 0;
 
-	if (stdin_watcher_started) {
-		stop_stdin_stop_watcher();
-		stdin_watcher_started = 0;
-	}
-
-	cli_waveform_session_set_stream_mode(CLI_STREAM_CAPTURE);
-	cli_waveform_session_unbind_decode_runtime();
-	stream_bound = 0;
-
 	if (result) {
+		pthread_mutex_lock(&runtime->mutex);
 		result->sample_bytes = runtime->sample_bytes;
 		result->sample_count = (uint64_t)request->unitsize > 0 ?
 		    runtime->sample_bytes / (uint64_t)request->unitsize : 0;
 		snprintf(result->started_at, sizeof(result->started_at), "%s",
 			 runtime->started_at);
 		result->started_at_ms = runtime->started_at_ms;
+		pthread_mutex_unlock(&runtime->mutex);
 	}
 
 	if (runtime->error) {
@@ -1100,6 +1281,19 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	}
 	if (result)
 		result->file_written = TRUE;
+
+	pthread_mutex_lock(&runtime->mutex);
+	runtime->state = CLI_CAPTURE_STATE_DONE;
+	pthread_mutex_unlock(&runtime->mutex);
+
+	if (stdin_watcher_started) {
+		stop_stdin_stop_watcher();
+		stdin_watcher_started = 0;
+	}
+
+	cli_waveform_session_set_stream_mode(CLI_STREAM_CAPTURE);
+	cli_waveform_session_unbind_decode_runtime();
+	stream_bound = 0;
 
 	{
 		uint64_t expected = request->stream_mode == CLI_STREAM_CAPTURE ?
@@ -1136,10 +1330,15 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	rc = 0;
 
 done:
-	if (stdin_watcher_started)
-		stop_stdin_stop_watcher();
 	if (mutex_locked)
 		pthread_mutex_unlock(&runtime->mutex);
+	if (runtime_inited) {
+		pthread_mutex_lock(&runtime->mutex);
+		runtime->state = CLI_CAPTURE_STATE_DONE;
+		pthread_mutex_unlock(&runtime->mutex);
+	}
+	if (stdin_watcher_started)
+		stop_stdin_stop_watcher();
 	if (collect_started && !stop_collect_called)
 		ds_stop_collect();
 	if (stream_bound) {
@@ -1173,6 +1372,7 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 	uint64_t samplerate = 0;
 	gboolean use_decode_export;
 	gboolean use_dsl;
+	gboolean json_events;
 	int rc = 1;
 
 	if (!shape)
@@ -1187,6 +1387,7 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 	json_path = shape->json_file;
 	format_id = shape->output_format_id ? shape->output_format_id : "srzip";
 	use_dsl = shape->use_dsl_output;
+	json_events = shape->json_events;
 
 	cli_source_logic_init(&logic_source);
 	memset(&session_request, 0, sizeof(session_request));
@@ -1199,17 +1400,19 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 		fprintf(stderr, "invalid output file \"%s\": %s\n",
 			output_file ? output_file : "",
 			session_error ? session_error : "invalid path");
-		rc = write_command_error(json_path, command_name,
-					 session_error ? session_error :
-					 "invalid output file");
+		rc = write_live_command_error(json_path, command_name,
+					      json_events,
+					      session_error ? session_error :
+					      "invalid output file");
 		goto done;
 	}
 
 	cli_source_channel_selection_reset_defaults(channel_state);
 	if (shape->channels &&
 	    cli_source_channel_selection_parse(channel_state, shape->channels) != 0) {
-		rc = write_command_error(json_path, command_name,
-					 "invalid channel selection");
+		rc = write_live_command_error(json_path, command_name,
+					      json_events,
+					      "invalid channel selection");
 		goto done;
 	}
 	if (shape->trig_pos_arg)
@@ -1218,8 +1421,8 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 
 	if (cli_source_logic_open_live(&logic_source, shape, channel_state,
 				       &session_error) != 0) {
-		rc = write_command_error(
-			json_path, command_name,
+		rc = write_live_command_error(
+			json_path, command_name, json_events,
 			session_error ? session_error :
 			"failed to prepare logic source");
 		goto done;
@@ -1238,8 +1441,8 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 		fprintf(stderr, "%s\n",
 			session_error ? session_error :
 			"failed to prepare live capture config");
-		rc = write_command_error(
-			json_path, command_name,
+		rc = write_live_command_error(
+			json_path, command_name, json_events,
 			session_error ? session_error :
 			"failed to prepare live capture config");
 		goto done;
@@ -1248,8 +1451,9 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 	if (use_decode_export) {
 		decode_runtime = cli_decode_runtime_create();
 		if (!decode_runtime) {
-			rc = write_command_error(json_path, command_name,
-						 "failed to allocate decode runtime");
+			rc = write_live_command_error(json_path, command_name,
+						      json_events,
+						      "failed to allocate decode runtime");
 			goto done;
 		}
 		if (cli_decode_runtime_prepare_live(decode_runtime,
@@ -1257,8 +1461,8 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 						    logic_source.channels,
 						    samplerate,
 						    logic_source.source_label) != 0) {
-			rc = write_command_error(
-				json_path, command_name,
+			rc = write_live_command_error(
+				json_path, command_name, json_events,
 				cli_decode_runtime_error_text(decode_runtime));
 			goto done;
 		}
@@ -1280,6 +1484,7 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 	session_request.time_msec = shape->time_msec;
 	session_request.hw_nch = logic_source.hw_nch;
 	session_request.unitsize = logic_source.unitsize;
+	session_request.json_events = json_events;
 
 	if (cli_waveform_session_run(&session_request, &session_result,
 				     &session_error) != 0) {
@@ -1289,12 +1494,14 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 			 "capture error or timeout");
 		fprintf(stderr, "%s\n", err);
 		if (use_decode_export) {
-			rc = write_command_error(json_path, command_name, err);
+			rc = write_live_command_error(json_path, command_name,
+						      json_events, err);
 		} else {
 			write_capture_outcome(json_path, meta_file, format_id,
 					      output_file, channel_state,
 					      samplerate, logic_source.unitsize,
-					      &session_result, FALSE, err);
+					      &session_result, FALSE,
+					      json_events, err);
 			rc = 1;
 		}
 		goto done;
@@ -1302,22 +1509,34 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 
 	if (use_decode_export) {
 		if (cli_decode_runtime_finalize_live(decode_runtime) != 0) {
-			rc = write_command_error(
-				json_path, command_name,
+			rc = write_live_command_error(
+				json_path, command_name, json_events,
 				cli_decode_runtime_error_text(decode_runtime));
 			goto done;
 		}
 
-		printf("Decoded %u stacks to %u files.\n",
-		       shape->pd_stack_count,
-		       shape->decode_output_count);
+		if (json_events) {
+			emit_done_event_json(
+				TRUE,
+				cli_waveform_session_stop_reason_name(
+					session_result.stop_reason),
+				session_result.sample_count,
+				samplerate,
+				samples_to_duration_ms(session_result.sample_count,
+						       samplerate),
+				"", TRUE, TRUE, NULL);
+		} else {
+			printf("Decoded %u stacks to %u files.\n",
+			       shape->pd_stack_count,
+			       shape->decode_output_count);
+		}
 		rc = 0;
 		goto done;
 	}
 
 	write_capture_outcome(json_path, meta_file, format_id, output_file,
 			      channel_state, samplerate, logic_source.unitsize,
-			      &session_result, TRUE, NULL);
+			      &session_result, TRUE, json_events, NULL);
 	rc = 0;
 
 done:

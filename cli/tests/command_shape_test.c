@@ -233,6 +233,37 @@ static void test_show_and_get_accept_channel_and_serial(void)
 	cli_command_option_state_clear(&opts);
 }
 
+static void test_json_events_option_rules(void)
+{
+	struct cli_option_state opts;
+	struct cli_command_shape shape;
+
+	cli_command_option_state_init(&opts);
+	cli_command_shape_init(&shape);
+	opts.drv = g_strdup("virtual-demo");
+	opts.output_file = g_strdup("cap.dsl");
+	opts.output_format = g_strdup("dsl");
+	opts.json_events = TRUE;
+
+	expect_true("json_events_live_capture",
+		    cli_command_shape_build(&shape, &opts) == 0,
+		    "live capture should accept --json-events");
+	expect_true("json_events_flag", shape.json_events,
+		    "shape.json_events should be true");
+	cli_command_shape_clear(&shape);
+	cli_command_option_state_clear(&opts);
+
+	cli_command_option_state_init(&opts);
+	cli_command_shape_init(&shape);
+	opts.scan_devs = TRUE;
+	opts.json_events = TRUE;
+	expect_true("json_events_rejected_on_scan",
+		    cli_command_shape_build(&shape, &opts) != 0,
+		    "scan should reject --json-events");
+	cli_command_shape_clear(&shape);
+	cli_command_option_state_clear(&opts);
+}
+
 int main(void)
 {
 	test_selector_conflict();
@@ -242,6 +273,7 @@ int main(void)
 	test_live_decode_rejects_waveform_output();
 	test_path_normalization_windows();
 	test_show_and_get_accept_channel_and_serial();
+	test_json_events_option_rules();
 	printf("command_shape_test: PASS\n");
 	return 0;
 }

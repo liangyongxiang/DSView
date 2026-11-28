@@ -57,6 +57,7 @@ void cli_command_option_state_clear(struct cli_option_state *state)
 	state->scan_devs = FALSE;
 	state->show = FALSE;
 	state->set = FALSE;
+	state->json_events = FALSE;
 	state->help = FALSE;
 }
 
@@ -105,7 +106,8 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 		OPT_TRIG_POS,
 		OPT_DECODE_START,
 		OPT_DECODE_END,
-		OPT_SERIAL
+		OPT_SERIAL,
+		OPT_JSON_EVENTS
 	};
 
 	static const struct option long_options[] = {
@@ -126,6 +128,7 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 		{ "decode-output", required_argument, NULL, OPT_DECODE_OUTPUT },
 		{ "meta", required_argument, NULL, OPT_META },
 		{ "json", required_argument, NULL, OPT_JSON },
+		{ "json-events", no_argument, NULL, OPT_JSON_EVENTS },
 		{ "trig-pos", required_argument, NULL, OPT_TRIG_POS },
 		{ "decode-start", required_argument, NULL, OPT_DECODE_START },
 		{ "decode-end", required_argument, NULL, OPT_DECODE_END },
@@ -209,6 +212,9 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 			if (set_single_option(&opts->json_file, optarg, "--json") != 0)
 				return 1;
 			break;
+		case OPT_JSON_EVENTS:
+			opts->json_events = TRUE;
+			break;
 		case OPT_TRIG_POS:
 			if (set_single_option(&opts->trig_pos_arg, optarg,
 					      "--trig-pos") != 0)
@@ -281,6 +287,7 @@ void cli_command_options_show_help(const struct cli_option_state *opts)
 		"  --decode-output FILE    Protocol table export file; one required for each -P.\n"
 		"  --meta FILE             Optional metadata sidecar path.\n"
 		"  --json FILE             Optional command-result JSON sidecar path.\n"
+		"  --json-events           Emit newline-delimited JSON lifecycle events on stdout.\n"
 		"  --trig-pos PCT          Pre-trigger percentage (default 50).\n"
 		"  --decode-start T        Decode window start time (e.g. 1.5s, 200ms).\n"
 		"  --decode-end T          Decode window end time (e.g. 1.5s, 200ms).\n"

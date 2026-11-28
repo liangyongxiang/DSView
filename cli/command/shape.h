@@ -47,6 +47,7 @@ struct cli_command_shape {
 	guint pd_stack_count;
 	guint decode_output_count;
 	gboolean use_dsl_output;
+	gboolean json_events;
 	gboolean has_samples;
 	uint64_t sample_limit;
 	gboolean has_time;

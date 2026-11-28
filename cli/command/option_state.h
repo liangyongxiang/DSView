@@ -7,6 +7,7 @@ struct cli_option_state {
 	gboolean scan_devs;
 	gboolean show;
 	gboolean set;
+	gboolean json_events;
 	gboolean help;
 	gchar *drv;
 	gchar *serial;

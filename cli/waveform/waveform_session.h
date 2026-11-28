@@ -40,6 +40,7 @@ struct cli_waveform_session_request {
 	uint64_t time_msec;
 	int hw_nch;
 	int unitsize;
+	gboolean json_events;
 };
 
 enum cli_capture_stop_reason {
