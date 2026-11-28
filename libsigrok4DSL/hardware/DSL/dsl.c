@@ -347,7 +347,7 @@ SR_PRIV void dsl_usb_fill_identity(libusb_device *dev, struct sr_usb_dev_inst *u
     }
 
     if (usb->serial[0] == '\0')
-        snprintf(usb->serial, sizeof(usb->serial), "usb:%s", usb->usb_path);
+        snprintf(usb->serial, sizeof(usb->serial), "usb-%s", usb->usb_path);
 }
 
 static void dsl_usb_soft_stop(libusb_device_handle *hdl)

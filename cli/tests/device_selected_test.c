@@ -72,7 +72,7 @@ static void test_multi_device_selection(void)
 	list[3].handle = 4;
 	snprintf(list[3].name, sizeof(list[3].name), "DSLogic U3Pro16");
 	snprintf(list[3].driver_name, sizeof(list[3].driver_name), "DSLogic");
-	snprintf(list[3].serial, sizeof(list[3].serial), "usb:2-6.1");
+	snprintf(list[3].serial, sizeof(list[3].serial), "usb-2-6.1");
 	snprintf(list[3].usb_path, sizeof(list[3].usb_path), "2-6.1");
 	snprintf(list[3].conn, sizeof(list[3].conn), "2.9");
 	list[3].dev_type = DEV_TYPE_USB;
@@ -84,8 +84,8 @@ static void test_multi_device_selection(void)
 		    cli_device_selected_match_scan_list(list, 4, "DSLogic:serial=SN-AAA111", NULL, &err) == 1,
 		    "should pick first DSLogic by driver:serial=");
 	expect_true("select_by_usb_path_serial",
-		    cli_device_selected_match_scan_list(list, 4, "DSLogic", "usb:2-6.1", &err) == 3,
-		    "should pick third DSLogic by usb: path serial");
+		    cli_device_selected_match_scan_list(list, 4, "DSLogic:serial=usb-2-6.1", NULL, &err) == 3,
+		    "should pick third DSLogic by usb- path driver_spec");
 	expect_true("select_by_bare_usb_path",
 		    cli_device_selected_match_scan_list(list, 4, "DSLogic", "2-5.5", &err) == 2,
 		    "should match usb_path via --serial");
