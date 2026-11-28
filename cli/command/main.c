@@ -4,10 +4,22 @@
 #include "command_internal.h"
 #include "json.h"
 
+/* 用户主动早停标记(优雅停止: POSIX SIGTERM / Windows CTRL_BREAK→SIGBREAK)。
+ * 早停是合法用法 —— vsf-bench 在 fast fail 时经它中途停止长采集且保全第一
+ * 现场波形; 波形会话的"样本数不足期望 90% 判截断"校验据此豁免(早停时样本
+ * 必然少于整窗期望), 已采数据照常落盘并以 exit 0 结束。 */
+static volatile sig_atomic_t g_user_stop_requested = 0;
+
 static void on_sigterm(int sig)
 {
     (void)sig;
+    g_user_stop_requested = 1;
     ds_stop_collect();
+}
+
+int cli_command_user_stop_requested(void)
+{
+    return g_user_stop_requested != 0;
 }
 
 int main(int argc, char **argv)

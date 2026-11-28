@@ -293,11 +293,37 @@ static uint64_t compute_guard_limit_samples(uint64_t samplerate,
 	else
 		expected_samples += rem_samples;
 
+	/* F2(2026-07-27): 解除 2^32 硬顶。原实现(expected*8 封顶 2^32)把 >134s@4MHz
+	 * 的采集截到 17.9min; 设备 FPGA 计数器物理上限为 2^32x16 样本(≈4.8h@4MHz),
+	 * guard limit 改为期望值 +10% 余量(覆盖 Windows 轮询节拍缺陷的漏尾率)。 */
 	if (!expected_samples)
 		expected_samples = 1;
-	if (expected_samples > 4294967295ULL / 8ULL)
-		return 4294967295ULL;
-	return expected_samples * 8ULL;
+	if (expected_samples > (UINT64_MAX / 11ULL) * 10ULL)
+		return UINT64_MAX;
+	return expected_samples + expected_samples / 10ULL;
+}
+
+uint64_t cli_device_config_capture_expected_samples(uint64_t limit_samples,
+						    uint64_t samplerate,
+						    uint64_t time_msec)
+{
+	if (limit_samples)
+		return limit_samples;
+	if (!samplerate || !time_msec)
+		return 0;
+	return samplerate * (time_msec / 1000ULL) +
+		samplerate * (time_msec % 1000ULL) / 1000ULL;
+}
+
+int cli_device_config_capture_is_truncated(uint64_t sample_count,
+					   uint64_t expected_samples,
+					   int user_stop_requested)
+{
+	/* 用户主动早停(CTRL_BREAK/SIGTERM)豁免: 早停时样本必然少于整窗期望,
+	 * 是合法用法而非截断故障; 无期望基线(无 limit 无 time)同样不判。 */
+	if (user_stop_requested || !expected_samples)
+		return 0;
+	return sample_count < expected_samples - expected_samples / 10ULL;
 }
 
 int cli_device_config_read_named_text(const char *name, char **text_out)

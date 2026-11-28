@@ -262,13 +262,13 @@ static void test_prepare_live_capture_time_guard(void)
 		    error_text ? error_text :
 		    "time-based capture config should succeed");
 	expect_true("prepare_live_capture_time_guard",
-		    state.hardware_limit_samples == 16000000ULL,
+		    state.hardware_limit_samples == 2200000ULL,
 		    "guard limit mismatch");
 	expect_true("prepare_live_capture_time_guard",
 		    state.runtime_limit_samples == 0ULL,
 		    "runtime limit should stay zero for time-based capture");
 	expect_true("prepare_live_capture_time_guard",
-		    read_u64_config(SR_CONF_LIMIT_SAMPLES) == 16000000ULL,
+		    read_u64_config(SR_CONF_LIMIT_SAMPLES) == 2200000ULL,
 		    "stored hardware limit mismatch");
 	expect_true("prepare_live_capture_time_guard",
 		    read_u64_config(SR_CONF_CAPTURE_RATIO) == 25ULL,
@@ -302,12 +302,63 @@ static void test_prepare_live_capture_existing_limit(void)
 		    "capture ratio should be updated");
 }
 
+static void test_capture_expected_and_truncation(void)
+{
+	/* 期望样本数: limit_samples 优先 */
+	expect_true("capture_expected",
+		    cli_device_config_capture_expected_samples(
+			    5000000ULL, 4000000ULL, 1000ULL) == 5000000ULL,
+		    "explicit limit_samples should win");
+	/* 时间窗期望: 4MHz × 1s = 4M */
+	expect_true("capture_expected",
+		    cli_device_config_capture_expected_samples(
+			    0, 4000000ULL, 1000ULL) == 4000000ULL,
+		    "time-based expectation mismatch");
+	/* 亚秒时间窗: 4MHz × 1500ms = 6M */
+	expect_true("capture_expected",
+		    cli_device_config_capture_expected_samples(
+			    0, 4000000ULL, 1500ULL) == 6000000ULL,
+		    "sub-second expectation mismatch");
+	/* 无 limit 无 time → 0(无期望基线) */
+	expect_true("capture_expected",
+		    cli_device_config_capture_expected_samples(0, 0, 0) == 0 &&
+		    cli_device_config_capture_expected_samples(
+			    0, 4000000ULL, 0) == 0,
+		    "missing baseline should yield zero expectation");
+
+	/* 自然到期 88.06% < 90% → 截断(实测漏尾形态, 40960 块量化) */
+	expect_true("capture_truncated",
+		    cli_device_config_capture_is_truncated(
+			    3522560ULL, 4000000ULL, 0) != 0,
+		    "88% delivery should be flagged truncated");
+	/* 恰好 90% → 不截断(阈值含边界) */
+	expect_true("capture_truncated",
+		    cli_device_config_capture_is_truncated(
+			    3600000ULL, 4000000ULL, 0) == 0,
+		    "exactly 90% should pass");
+	/* 90.11% → 不截断 */
+	expect_true("capture_truncated",
+		    cli_device_config_capture_is_truncated(
+			    3604480ULL, 4000000ULL, 0) == 0,
+		    "90.11% delivery should pass");
+	/* 用户主动早停豁免: 哪怕样本远低于期望也不判截断 */
+	expect_true("capture_truncated_user_stop",
+		    cli_device_config_capture_is_truncated(
+			    1000ULL, 4000000ULL, 1) == 0,
+		    "user-requested early stop must be exempt");
+	/* 无期望基线豁免 */
+	expect_true("capture_truncated_no_baseline",
+		    cli_device_config_capture_is_truncated(0, 0, 0) == 0,
+		    "zero expectation must be exempt");
+}
+
 int main(void)
 {
 	test_current_values_and_read_request();
 	test_apply_args_collects_applied_values();
 	test_prepare_live_capture_time_guard();
 	test_prepare_live_capture_existing_limit();
+	test_capture_expected_and_truncation();
 	reset_config_store();
 	printf("device_config_test: PASS\n");
 	return 0;

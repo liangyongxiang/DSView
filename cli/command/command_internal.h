@@ -16,4 +16,7 @@ int capture_run(const struct cli_command_shape *shape);
 int export_run(const struct cli_command_shape *shape);
 int decode_run(const struct cli_command_shape *shape);
 
+/* 用户是否已请求优雅早停(SIGTERM/SIGBREAK); 见 main.c g_user_stop_requested。 */
+int cli_command_user_stop_requested(void);
+
 #endif
