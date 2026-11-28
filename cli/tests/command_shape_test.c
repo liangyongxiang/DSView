@@ -4,6 +4,7 @@
 
 #include "shape.h"
 #include "option_state.h"
+#include "path_normalize.h"
 
 static void fail_test(const char *name, const char *message)
 {
@@ -161,6 +162,77 @@ static void test_live_decode_rejects_waveform_output(void)
 	cli_command_option_state_clear(&opts);
 }
 
+static void test_path_normalization_windows(void)
+{
+	char *norm = NULL;
+	const char *err = NULL;
+
+	expect_true("msys_drive_lower",
+		    cli_support_path_normalize_for_platform(
+			    "/c/Users/test/out.dsl", TRUE, &norm, &err) == 0,
+		    "MSYS drive path should normalize");
+	expect_text("msys_drive_lower", "C:/Users/test/out.dsl", norm);
+	g_free(norm);
+
+	expect_true("msys_drive_upper",
+		    cli_support_path_normalize_for_platform(
+			    "/D/logs/a.sr", TRUE, &norm, &err) == 0,
+		    "MSYS uppercase drive path should normalize");
+	expect_text("msys_drive_upper", "D:/logs/a.sr", norm);
+	g_free(norm);
+
+	expect_true("windows_path_passthrough",
+		    cli_support_path_normalize_for_platform(
+			    "C:\\Users\\test\\out.dsl", TRUE, &norm, &err) == 0,
+		    "Windows path should pass through");
+	expect_text("windows_path_passthrough", "C:\\Users\\test\\out.dsl", norm);
+	g_free(norm);
+
+	expect_true("unc_path_passthrough",
+		    cli_support_path_normalize_for_platform(
+			    "//server/share/out.dsl", TRUE, &norm, &err) == 0,
+		    "UNC path should pass through");
+	expect_text("unc_path_passthrough", "//server/share/out.dsl", norm);
+	g_free(norm);
+
+	expect_true("unsupported_posix_on_windows",
+		    cli_support_path_normalize_for_platform(
+			    "/tmp/out.dsl", TRUE, &norm, &err) != 0,
+		    "POSIX /tmp path on Windows should fail explicitly");
+	expect_true("unsupported_posix_on_windows_msg",
+		    err && strstr(err, "POSIX") != NULL,
+		    "error message should mention POSIX path");
+
+	expect_true("posix_on_linux",
+		    cli_support_path_normalize_for_platform(
+			    "/tmp/out.dsl", FALSE, &norm, &err) == 0,
+		    "POSIX path on non-Windows should pass through");
+	expect_text("posix_on_linux", "/tmp/out.dsl", norm);
+	g_free(norm);
+}
+
+static void test_show_and_get_accept_channel_and_serial(void)
+{
+	struct cli_option_state opts;
+	struct cli_command_shape shape;
+
+	cli_command_option_state_init(&opts);
+	cli_command_shape_init(&shape);
+	opts.show = TRUE;
+	opts.drv = g_strdup("DSLogic");
+	opts.serial = g_strdup("usb:2-5.4");
+	opts.configs = dup_strv("samplerate=50M", NULL);
+	opts.channels = g_strdup("0,1");
+
+	expect_true("show_with_config_channels",
+		    cli_command_shape_build(&shape, &opts) == 0,
+		    "show should allow -c, -C, and --serial");
+	expect_text("show_serial", "usb:2-5.4", shape.serial);
+
+	cli_command_shape_clear(&shape);
+	cli_command_option_state_clear(&opts);
+}
+
 int main(void)
 {
 	test_selector_conflict();
@@ -168,6 +240,8 @@ int main(void)
 	test_offline_export_dsl();
 	test_live_decode_output_mismatch();
 	test_live_decode_rejects_waveform_output();
+	test_path_normalization_windows();
+	test_show_and_get_accept_channel_and_serial();
 	printf("command_shape_test: PASS\n");
 	return 0;
 }

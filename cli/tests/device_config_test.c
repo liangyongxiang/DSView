@@ -352,6 +352,52 @@ static void test_capture_expected_and_truncation(void)
 		    "zero expectation must be exempt");
 }
 
+static void test_samplerate_and_device_limits(void)
+{
+	const uint64_t u3pro_rates[] = {
+		1000000ULL, 2000000ULL, 50000000ULL, 100000000ULL,
+		125000000ULL, 250000000ULL, 500000000ULL, 1000000000ULL
+	};
+	const char *err = NULL;
+	char *cfg_args[2] = { "samplerate=200M", NULL };
+	uint64_t parsed_rate = 0;
+	uint64_t max_stream = cli_device_config_max_stream_samples();
+
+	expect_true("rate_valid_100m",
+		    cli_device_config_validate_samplerate_in_list(
+			    100000000ULL, u3pro_rates, 8, &err) == 0,
+		    "100M should be valid");
+	expect_true("rate_valid_250m",
+		    cli_device_config_validate_samplerate_in_list(
+			    250000000ULL, u3pro_rates, 8, &err) == 0,
+		    "250M should be valid");
+	expect_true("rate_invalid_200m",
+		    cli_device_config_validate_samplerate_in_list(
+			    200000000ULL, u3pro_rates, 8, &err) != 0 &&
+		    err && strstr(err, "unsupported samplerate") != NULL,
+		    "200M must be rejected on U3Pro16 discrete table");
+	expect_true("rate_invalid_400m",
+		    cli_device_config_validate_samplerate_in_list(
+			    400000000ULL, u3pro_rates, 8, &err) != 0,
+		    "400M must be rejected on U3Pro16 discrete table");
+	expect_true("args_specify_samplerate",
+		    cli_device_config_args_specify_samplerate(cfg_args, &parsed_rate) == 1 &&
+		    parsed_rate == 200000000ULL,
+		    "should parse explicit samplerate from -c");
+	expect_true("budget_within_limit",
+		    cli_device_config_check_sample_budget(
+			    500000000ULL, max_stream, 50000000ULL, &err) == 0,
+		    "500M samples should fit stream limit");
+	expect_true("budget_exceeds_limit",
+		    cli_device_config_check_sample_budget(
+			    max_stream + 64ULL, max_stream, 100000000ULL, &err) != 0 &&
+		    err && strstr(err, "exceeds device limit") != NULL,
+		    "request above max_stream should fail upfront");
+	expect_true("max_duration_ms",
+		    cli_device_config_max_duration_ms(500000000ULL, 50000000ULL) == 10000ULL,
+		    "duration_ms mismatch");
+}
+
 int main(void)
 {
 	test_current_values_and_read_request();
@@ -359,6 +405,7 @@ int main(void)
 	test_prepare_live_capture_time_guard();
 	test_prepare_live_capture_existing_limit();
 	test_capture_expected_and_truncation();
+	test_samplerate_and_device_limits();
 	reset_config_store();
 	printf("device_config_test: PASS\n");
 	return 0;

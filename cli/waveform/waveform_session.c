@@ -20,6 +20,12 @@
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 struct capture_runtime_state {
 	pthread_mutex_t mutex;
@@ -60,7 +66,6 @@ static pthread_mutex_t capture_bridge_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct capture_callback_bridge capture_bridge = {
 	.stream_mode = CLI_STREAM_CAPTURE,
 };
-static gint stdin_watcher_generation = 0;
 
 const char *cli_waveform_session_stop_reason_name(
 	enum cli_capture_stop_reason reason)
@@ -132,41 +137,162 @@ static void format_utc_timestamp_ms(char *buf, size_t buf_sz,
 		 tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, ms);
 }
 
+static volatile int stdin_watcher_stop = 0;
+static GThread *stdin_watcher_thread = NULL;
+
+static int stdin_line_requests_stop(char *line)
+{
+	char *trimmed = g_strstrip(line);
+
+	return g_ascii_strcasecmp(trimmed, "stop") == 0 ||
+	       g_ascii_strcasecmp(trimmed, "quit") == 0;
+}
+
 static gpointer stdin_stop_watcher_proc(gpointer data)
 {
-	gint my_gen = GPOINTER_TO_INT(data);
 	char line[128];
+	size_t len = 0;
 
-	while (g_atomic_int_get(&stdin_watcher_generation) == my_gen) {
-		char *trimmed;
+	(void)data;
 
-		if (!fgets(line, sizeof(line), stdin))
-			break;
-		if (g_atomic_int_get(&stdin_watcher_generation) != my_gen)
-			break;
-		trimmed = g_strstrip(line);
-		if (g_ascii_strcasecmp(trimmed, "stop") == 0 ||
-		    g_ascii_strcasecmp(trimmed, "quit") == 0) {
-			cli_command_request_user_stop();
-			break;
+#ifdef _WIN32
+	{
+		HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+		DWORD ftype;
+
+		if (h == NULL || h == INVALID_HANDLE_VALUE)
+			return NULL;
+		ftype = GetFileType(h);
+		if (ftype != FILE_TYPE_PIPE && ftype != FILE_TYPE_CHAR &&
+		    ftype != FILE_TYPE_DISK)
+			return NULL;
+
+		while (!g_atomic_int_get(&stdin_watcher_stop)) {
+			if (ftype == FILE_TYPE_PIPE) {
+				DWORD avail = 0;
+				DWORD nread = 0;
+				char ch = 0;
+
+				if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL))
+					break;
+				if (avail == 0) {
+					Sleep(20);
+					continue;
+				}
+				if (!ReadFile(h, &ch, 1, &nread, NULL) || nread == 0)
+					break;
+				if (ch == '\n' || ch == '\r') {
+					line[len] = '\0';
+					if (len > 0 && stdin_line_requests_stop(line)) {
+						cli_command_request_user_stop();
+						break;
+					}
+					len = 0;
+				} else if (len + 1 < sizeof(line)) {
+					line[len++] = ch;
+				}
+			} else if (ftype == FILE_TYPE_CHAR) {
+				DWORD mode = 0;
+				INPUT_RECORD rec;
+				DWORD nread = 0;
+
+				if (!GetConsoleMode(h, &mode)) {
+					Sleep(20);
+					continue;
+				}
+				if (WaitForSingleObject(h, 20) != WAIT_OBJECT_0)
+					continue;
+				if (!ReadConsoleInputA(h, &rec, 1, &nread) || nread == 0)
+					break;
+				if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
+					char ch = rec.Event.KeyEvent.uChar.AsciiChar;
+
+					if (ch == '\r' || ch == '\n') {
+						line[len] = '\0';
+						if (len > 0 && stdin_line_requests_stop(line)) {
+							cli_command_request_user_stop();
+							break;
+						}
+						len = 0;
+					} else if (ch >= 0x20 && len + 1 < sizeof(line)) {
+						line[len++] = ch;
+					}
+				}
+			} else {
+				DWORD nread = 0;
+				char ch = 0;
+
+				if (!ReadFile(h, &ch, 1, &nread, NULL) || nread == 0)
+					break;
+				if (ch == '\n' || ch == '\r') {
+					line[len] = '\0';
+					if (len > 0 && stdin_line_requests_stop(line)) {
+						cli_command_request_user_stop();
+						break;
+					}
+					len = 0;
+				} else if (len + 1 < sizeof(line)) {
+					line[len++] = ch;
+				}
+			}
 		}
+	}
+#else
+	while (!g_atomic_int_get(&stdin_watcher_stop)) {
+		struct pollfd pfd;
+		int prc;
+		char ch = 0;
+		ssize_t nread;
+
+		pfd.fd = STDIN_FILENO;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		prc = poll(&pfd, 1, 20);
+		if (prc < 0)
+			break;
+		if (prc == 0)
+			continue;
+		if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))
+			break;
+		if (!(pfd.revents & POLLIN))
+			continue;
+		nread = read(STDIN_FILENO, &ch, 1);
+		if (nread <= 0)
+			break;
+		if (ch == '\n' || ch == '\r') {
+			line[len] = '\0';
+			if (len > 0 && stdin_line_requests_stop(line)) {
+				cli_command_request_user_stop();
+				break;
+			}
+			len = 0;
+		} else if (len + 1 < sizeof(line)) {
+			line[len++] = ch;
+		}
+	}
+#endif
+	if (len > 0 && !g_atomic_int_get(&stdin_watcher_stop)) {
+		line[len] = '\0';
+		if (stdin_line_requests_stop(line))
+			cli_command_request_user_stop();
 	}
 	return NULL;
 }
 
 static void start_stdin_stop_watcher(void)
 {
-	gint gen = g_atomic_int_add(&stdin_watcher_generation, 1) + 1;
-	GThread *th = g_thread_new("stdin_stop", stdin_stop_watcher_proc,
-				   GINT_TO_POINTER(gen));
-
-	if (th)
-		g_thread_unref(th);
+	g_atomic_int_set(&stdin_watcher_stop, 0);
+	stdin_watcher_thread = g_thread_new("stdin_stop",
+					    stdin_stop_watcher_proc, NULL);
 }
 
 static void stop_stdin_stop_watcher(void)
 {
-	g_atomic_int_inc(&stdin_watcher_generation);
+	g_atomic_int_set(&stdin_watcher_stop, 1);
+	if (stdin_watcher_thread) {
+		g_thread_join(stdin_watcher_thread);
+		stdin_watcher_thread = NULL;
+	}
 }
 
 void cli_waveform_session_wake_user_stop(void)
@@ -976,9 +1102,10 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 		result->file_written = TRUE;
 
 	{
-		uint64_t expected = cli_device_config_capture_expected_samples(
-			request->limit_samples, request->samplerate,
-			request->time_msec);
+		uint64_t expected = request->stream_mode == CLI_STREAM_CAPTURE ?
+			cli_device_config_capture_expected_samples(
+				request->limit_samples, request->samplerate,
+				request->time_msec) : 0ULL;
 		int user_stop = request->source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE ?
 			cli_command_user_stop_requested() : 0;
 		enum cli_capture_stop_reason reason =

@@ -212,6 +212,15 @@ add_executable(dsview-cli-session-timeout-test
     waveform/session_timeout.c
 )
 
+add_executable(dsview-cli-device-selected-test
+    tests/device_selected_test.c
+    device/device_selected.c
+    command/parse.c
+    runtime/runtime_layout.c
+    support/command_result_json.c
+    support/json.c
+)
+
 target_include_directories(dsview-cli PRIVATE
     "${DSVIEW_ROOT_DIR}"
     "${DSVIEW_ROOT_DIR}/DSView"
@@ -317,6 +326,16 @@ target_include_directories(dsview-cli-session-timeout-test PRIVATE
     ${DSVIEW_CLI_MODULE_DIRS}
 )
 
+target_include_directories(dsview-cli-device-selected-test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${DSVIEW_ROOT_DIR}"
+    "${DSVIEW_ROOT_DIR}/DSView"
+    "${DSVIEW_ROOT_DIR}/libsigrok4DSL"
+    "${DSVIEW_ROOT_DIR}/common"
+    ${DSVIEW_CLI_MODULE_DIRS}
+    ${GLIB_INCLUDE_DIRS}
+)
+
 target_compile_definitions(dsview-cli PRIVATE
     HAVE_LIBUSB_1_0=1
     HAVE_DSL_DEVICE=1
@@ -401,6 +420,13 @@ set_target_properties(dsview-cli-session-timeout-test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${DSVIEW_ROOT_DIR}/build.dir"
 )
 
+set_target_properties(dsview-cli-device-selected-test PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED YES
+    C_EXTENSIONS NO
+    RUNTIME_OUTPUT_DIRECTORY "${DSVIEW_ROOT_DIR}/build.dir"
+)
+
 if(NOT MSVC)
     target_compile_options(dsview-cli PRIVATE
         -Wno-unused-result
@@ -462,6 +488,12 @@ if(NOT MSVC)
         -Wno-unused-function
         -Wno-implicit-function-declaration
     )
+    target_compile_options(dsview-cli-device-selected-test PRIVATE
+        -Wno-unused-result
+        -Wno-unused-variable
+        -Wno-unused-function
+        -Wno-implicit-function-declaration
+    )
 endif()
 
 set(DSVIEW_CLI_LINK_LIBS
@@ -497,6 +529,7 @@ target_link_libraries(dsview-cli-decode-export-test ${DSVIEW_CLI_LINK_LIBS})
 target_link_libraries(dsview-cli-decode-summary-test ${DSVIEW_CLI_LINK_LIBS})
 target_link_libraries(dsview-cli-channel-selection-state-test ${DSVIEW_CLI_LINK_LIBS})
 target_link_libraries(dsview-cli-device-config-test ${DSVIEW_CLI_LINK_LIBS})
+target_link_libraries(dsview-cli-device-selected-test ${DSVIEW_CLI_LINK_LIBS})
 
 if(WIN32 AND STATIC_PKGDEPS_LIBS)
     set_target_properties(dsview-cli PROPERTIES LINK_FLAGS "-static -static-libgcc")
@@ -508,6 +541,7 @@ if(WIN32 AND STATIC_PKGDEPS_LIBS)
     set_target_properties(dsview-cli-decode-summary-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
     set_target_properties(dsview-cli-channel-selection-state-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
     set_target_properties(dsview-cli-device-config-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
+    set_target_properties(dsview-cli-device-selected-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
 endif()
 
 add_test(NAME dsview-cli-command-shape-test
@@ -528,6 +562,8 @@ add_test(NAME dsview-cli-device-config-test
     COMMAND dsview-cli-device-config-test)
 add_test(NAME dsview-cli-session-timeout-test
     COMMAND dsview-cli-session-timeout-test)
+add_test(NAME dsview-cli-device-selected-test
+    COMMAND dsview-cli-device-selected-test)
 
 install(TARGETS dsview-cli DESTINATION ${CMAKE_INSTALL_BINDIR})
 
