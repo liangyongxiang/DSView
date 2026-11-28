@@ -2120,6 +2120,10 @@ SR_PRIV int dsl_dev_close(struct sr_dev_inst *sdi)
     //sr_info("------------Close the libusb_device_handle:%p, struct:%p", usb->devhdl, usb);
 
 #ifdef _WIN32
+    if (devc && devc->pipe_fds[1] >= 0) {
+        _close(devc->pipe_fds[1]);
+        devc->pipe_fds[1] = -1;
+    }
     if (devc && devc->channel) {
         g_io_channel_shutdown(devc->channel, FALSE, NULL);
         g_io_channel_unref(devc->channel);
@@ -2128,10 +2132,6 @@ SR_PRIV int dsl_dev_close(struct sr_dev_inst *sdi)
     if (devc && devc->pipe_fds[0] >= 0) {
         _close(devc->pipe_fds[0]);
         devc->pipe_fds[0] = -1;
-    }
-    if (devc && devc->pipe_fds[1] >= 0) {
-        _close(devc->pipe_fds[1]);
-        devc->pipe_fds[1] = -1;
     }
 #endif
 
