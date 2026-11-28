@@ -9,6 +9,7 @@ struct cli_option_state {
 	gboolean set;
 	gboolean help;
 	gchar *drv;
+	gchar *serial;
 	gchar *input_file;
 	gchar **configs;
 	gchar **pd_stacks;

@@ -41,6 +41,9 @@ static void cli_device_selected_reset(struct cli_selected_device *device)
 	device->owns_library = FALSE;
 	device->virtual_handle = NULL_HANDLE;
 	memset(&device->info, 0, sizeof(device->info));
+	device->serial[0] = '\0';
+	device->usb_path[0] = '\0';
+	device->conn[0] = '\0';
 }
 
 void cli_device_selected_init(struct cli_selected_device *device)
@@ -67,19 +70,17 @@ static const char *device_error_hint(int err_code)
 	}
 }
 
-static int activate_device(int dev_index, struct ds_device_base_info *list, int count)
+static int activate_device_by_handle(int dev_index,
+				     const struct ds_device_scan_info *entry)
 {
 	ds_device_handle requested_handle;
 	int ret;
 
-	if (dev_index < 0 || dev_index >= count) {
-		fprintf(stderr, "device index %d out of range (0-%d)\n",
-			dev_index, count - 1);
+	if (!entry || entry->handle == NULL_HANDLE)
 		return -1;
-	}
 
-	requested_handle = list[dev_index].handle;
-	ret = ds_active_device_by_index(dev_index);
+	requested_handle = entry->handle;
+	ret = ds_active_device(requested_handle);
 	if (ret != SR_OK) {
 		int last_err = ds_get_last_error();
 		const char *hint = device_error_hint(last_err);
@@ -103,7 +104,7 @@ static int activate_device(int dev_index, struct ds_device_base_info *list, int 
 				"device %d (\"%s\") is in use by another application "
 				"(DSView GUI or another dsview-cli instance); "
 				"library fell back to \"%s\"\n",
-				dev_index, list[dev_index].name, activated.name);
+				dev_index, entry->name, activated.name);
 			return -2;
 		}
 	}
@@ -155,29 +156,83 @@ int cli_device_selected_query_info_silent(struct ds_device_base_info *list,
 	return 0;
 }
 
-static int resolve_device_index(struct ds_device_base_info *list, int count,
-				const char *driver_spec)
+static gboolean entry_matches_serial(const struct ds_device_scan_info *entry,
+				     const char *wanted_serial)
+{
+	if (!wanted_serial || !*wanted_serial)
+		return TRUE;
+	if (!entry)
+		return FALSE;
+	if (entry->serial[0] &&
+	    g_ascii_strcasecmp(entry->serial, wanted_serial) == 0)
+		return TRUE;
+	if (entry->usb_path[0] &&
+	    g_ascii_strcasecmp(entry->usb_path, wanted_serial) == 0)
+		return TRUE;
+	return FALSE;
+}
+
+static gboolean entry_matches_conn(const struct ds_device_scan_info *entry,
+				   const char *wanted_conn)
+{
+	if (!wanted_conn || !*wanted_conn)
+		return TRUE;
+	if (!entry)
+		return FALSE;
+	if (entry->conn[0] &&
+	    g_ascii_strcasecmp(entry->conn, wanted_conn) == 0)
+		return TRUE;
+	if (entry->usb_path[0] &&
+	    g_ascii_strcasecmp(entry->usb_path, wanted_conn) == 0)
+		return TRUE;
+	if (entry->serial[0] &&
+	    g_ascii_strcasecmp(entry->serial, wanted_conn) == 0)
+		return TRUE;
+	return FALSE;
+}
+
+int cli_device_selected_match_scan_list(const struct ds_device_scan_info *list,
+					int count,
+					const char *driver_spec,
+					const char *serial_opt,
+					const char **error_text_out)
 {
 	char wanted_driver[64];
-	char conn[64];
+	char wanted_conn[64];
+	char spec_serial[64];
+	const char *wanted_serial;
 
-	if (count <= 0)
+	if (error_text_out)
+		*error_text_out = NULL;
+	if (!list || count <= 0) {
+		if (error_text_out)
+			*error_text_out = "no devices found";
 		return -1;
+	}
 
-	cli_command_parse_driver_spec(driver_spec, wanted_driver, sizeof(wanted_driver),
-			  conn, sizeof(conn));
-	if (!wanted_driver[0])
+	cli_command_parse_driver_spec_ex(driver_spec,
+					 wanted_driver, sizeof(wanted_driver),
+					 wanted_conn, sizeof(wanted_conn),
+					 spec_serial, sizeof(spec_serial));
+	wanted_serial = (serial_opt && *serial_opt) ? serial_opt : spec_serial;
+
+	if (!wanted_driver[0] && !wanted_conn[0] && !wanted_serial[0])
 		return 0;
 
 	for (int i = 0; i < count; i++) {
-		struct ds_device_full_info info;
-
-		if (cli_device_selected_query_info_silent(list, count, i, &info) != 0)
+		if (wanted_driver[0] &&
+		    (!list[i].driver_name[0] ||
+		     g_ascii_strcasecmp(list[i].driver_name, wanted_driver) != 0))
 			continue;
-		if (g_ascii_strcasecmp(info.driver_name, wanted_driver) == 0)
-			return i;
+		if (!entry_matches_serial(&list[i], wanted_serial))
+			continue;
+		if (!entry_matches_conn(&list[i], wanted_conn))
+			continue;
+		return i;
 	}
 
+	if (error_text_out)
+		*error_text_out = "failed to open selected device";
 	return -1;
 }
 
@@ -186,6 +241,8 @@ void cli_device_selected_close(struct cli_selected_device *device)
 	if (!device)
 		return;
 
+	if (device->owns_library)
+		(void)ds_release_actived_device();
 	if (device->virtual_handle != NULL_HANDLE)
 		ds_remove_device(device->virtual_handle);
 	abandon_library_for_process_exit(device);
@@ -193,11 +250,12 @@ void cli_device_selected_close(struct cli_selected_device *device)
 	cli_device_selected_reset(device);
 }
 
-int cli_device_selected_open_live(struct cli_selected_device *device,
-				  const char *driver_spec,
-				  const char **error_text_out)
+int cli_device_selected_open_live_ex(struct cli_selected_device *device,
+				     const char *driver_spec,
+				     const char *serial_opt,
+				     const char **error_text_out)
 {
-	struct ds_device_base_info *list = NULL;
+	struct ds_device_scan_info *list = NULL;
 	int count = 0;
 	int dev_index;
 	int ret;
@@ -219,8 +277,8 @@ int cli_device_selected_open_live(struct cli_selected_device *device,
 	device->owns_library = TRUE;
 
 	ds_reload_device_list();
-	g_usleep(800000);
-	ds_get_device_list(&list, &count);
+	g_usleep(200000);
+	ds_get_device_scan_list(&list, &count);
 
 	if (count == 0) {
 		fprintf(stderr, "no devices found\n");
@@ -231,10 +289,15 @@ int cli_device_selected_open_live(struct cli_selected_device *device,
 		return -1;
 	}
 
-	dev_index = resolve_device_index(list, count, driver_spec);
+	dev_index = cli_device_selected_match_scan_list(list, count,
+							driver_spec,
+							serial_opt,
+							error_text_out);
 	if (dev_index < 0) {
-		fprintf(stderr, "no device matches driver spec: %s\n",
-			driver_spec ? driver_spec : "");
+		fprintf(stderr, "no device matches driver spec: %s%s%s\n",
+			driver_spec ? driver_spec : "",
+			(serial_opt && *serial_opt) ? " serial=" : "",
+			(serial_opt && *serial_opt) ? serial_opt : "");
 		g_free(list);
 		if (error_text_out)
 			*error_text_out = "failed to open selected device";
@@ -242,7 +305,14 @@ int cli_device_selected_open_live(struct cli_selected_device *device,
 		return -1;
 	}
 
-	ret = activate_device(dev_index, list, count);
+	snprintf(device->serial, sizeof(device->serial), "%s",
+		 list[dev_index].serial);
+	snprintf(device->usb_path, sizeof(device->usb_path), "%s",
+		 list[dev_index].usb_path);
+	snprintf(device->conn, sizeof(device->conn), "%s",
+		 list[dev_index].conn);
+
+	ret = activate_device_by_handle(dev_index, &list[dev_index]);
 	g_free(list);
 	if (ret != 0) {
 		if (error_text_out)
@@ -263,6 +333,14 @@ int cli_device_selected_open_live(struct cli_selected_device *device,
 	device->dev_index = dev_index;
 	device->mode = ds_get_actived_device_mode();
 	return 0;
+}
+
+int cli_device_selected_open_live(struct cli_selected_device *device,
+				  const char *driver_spec,
+				  const char **error_text_out)
+{
+	return cli_device_selected_open_live_ex(device, driver_spec, NULL,
+						error_text_out);
 }
 
 gboolean cli_device_selected_input_is_dsl(const char *path)

@@ -399,10 +399,11 @@ int cli_support_json_write_envelope(const char *path, const char *command,
 	g_string_append(json, "\",\"success\":");
 	g_string_append(json, success ? "true" : "false");
 
-	if (success && result) {
+	if (result) {
 		g_string_append(json, ",\"result\":");
 		append_rendered_value(json, result);
-	} else if (!success) {
+	}
+	if (!success) {
 		g_string_append(json, ",\"error\":\"");
 		append_escaped_text(json, error_text ? error_text : "unknown error");
 		g_string_append_c(json, '"');

@@ -42,10 +42,32 @@ struct cli_waveform_session_request {
 	int unitsize;
 };
 
+enum cli_capture_stop_reason {
+	CLI_STOP_REASON_NONE = 0,
+	CLI_STOP_REASON_USER_STOP,
+	CLI_STOP_REASON_DURATION_REACHED,
+	CLI_STOP_REASON_DEVICE_LIMIT,
+	CLI_STOP_REASON_ERROR,
+};
+
 struct cli_waveform_session_result {
 	uint64_t sample_bytes;
 	uint64_t sample_count;
+	enum cli_capture_stop_reason stop_reason;
+	char started_at[40];
+	uint64_t started_at_ms;
+	gboolean file_written;
 };
+
+const char *cli_waveform_session_stop_reason_name(
+	enum cli_capture_stop_reason reason);
+enum cli_capture_stop_reason cli_waveform_session_classify_stop_reason(
+	int session_error,
+	int user_stop_requested,
+	int device_overflow,
+	uint64_t sample_count,
+	uint64_t expected_samples);
+void cli_waveform_session_wake_user_stop(void);
 
 int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 			     struct cli_waveform_session_result *result,

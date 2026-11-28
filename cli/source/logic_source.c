@@ -85,6 +85,12 @@ static int select_live_channel_mode(
 	return best_nch;
 }
 
+int cli_source_logic_select_channel_mode(
+	const struct channel_selection_state *channel_state)
+{
+	return select_live_channel_mode(channel_state);
+}
+
 void cli_source_logic_init(struct cli_logic_source *source)
 {
 	if (!source)
@@ -109,6 +115,8 @@ int cli_source_logic_open_live(struct cli_logic_source *source,
 			       const char **error_text_out)
 {
 	int hw_nch;
+	uint64_t requested_samplerate = 0;
+	int has_requested_samplerate = 0;
 
 	if (error_text_out)
 		*error_text_out = NULL;
@@ -119,8 +127,8 @@ int cli_source_logic_open_live(struct cli_logic_source *source,
 	}
 
 	cli_source_logic_init(source);
-	if (cli_device_selected_open_live(&source->device, shape->driver_spec,
-					  error_text_out) != 0) {
+	if (cli_device_selected_open_live_ex(&source->device, shape->driver_spec,
+					     shape->serial, error_text_out) != 0) {
 		if (error_text_out && !*error_text_out)
 			*error_text_out = "failed to open selected device";
 		return -1;
@@ -133,10 +141,23 @@ int cli_source_logic_open_live(struct cli_logic_source *source,
 		}
 		goto fail;
 	}
+
+	has_requested_samplerate = cli_device_config_args_specify_samplerate(
+		shape->configs, &requested_samplerate);
+
+	hw_nch = select_live_channel_mode(channel_state);
 	if (cli_device_config_apply_args(&source->device, shape->configs, NULL,
 					 error_text_out) != 0) {
 		if (error_text_out && !*error_text_out)
 			*error_text_out = "failed to apply --config values";
+		goto fail;
+	}
+	if (has_requested_samplerate &&
+	    cli_device_config_validate_active_samplerate(requested_samplerate,
+							 error_text_out) != 0) {
+		fprintf(stderr, "%s\n",
+			(error_text_out && *error_text_out) ?
+			*error_text_out : "unsupported samplerate");
 		goto fail;
 	}
 	if (read_source_samplerate(&source->samplerate, FALSE) != 0) {
@@ -147,7 +168,6 @@ int cli_source_logic_open_live(struct cli_logic_source *source,
 	if (!source->samplerate)
 		source->samplerate = 1000000ULL;
 
-	hw_nch = select_live_channel_mode(channel_state);
 	source->channels = source->device.info.di ?
 	    source->device.info.di->channels : NULL;
 	if (cli_source_channel_selection_prepare_live_logic(

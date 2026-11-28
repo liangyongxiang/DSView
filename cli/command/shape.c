@@ -1,4 +1,5 @@
 #include "shape.h"
+#include "path_normalize.h"
 
 #include <stdarg.h>
 #include <string.h>
@@ -100,8 +101,8 @@ static int unsupported_for_scan(const struct cli_option_state *opts)
 
 static int unsupported_for_show(const struct cli_option_state *opts)
 {
-	return has_text(opts->input_file) || opts->configs || opts->pd_stacks ||
-	       has_text(opts->channels) || has_text(opts->output_file) ||
+	return has_text(opts->input_file) || opts->pd_stacks ||
+	       has_text(opts->output_file) ||
 	       has_text(opts->output_format) || has_text(opts->samples) ||
 	       has_text(opts->time) || opts->decode_outputs ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
@@ -112,7 +113,7 @@ static int unsupported_for_show(const struct cli_option_state *opts)
 static int unsupported_for_get(const struct cli_option_state *opts)
 {
 	return has_text(opts->input_file) || opts->pd_stacks ||
-	       has_text(opts->channels) || has_text(opts->output_file) ||
+	       has_text(opts->output_file) ||
 	       has_text(opts->output_format) || has_text(opts->samples) ||
 	       has_text(opts->time) || opts->decode_outputs ||
 	       has_text(opts->meta_file) || has_text(opts->trig_pos_arg) ||
@@ -177,8 +178,33 @@ void cli_command_shape_clear(struct cli_command_shape *shape)
 	if (!shape)
 		return;
 
+	g_free(shape->owned_input_file);
+	g_free(shape->owned_output_file);
+	g_free(shape->owned_meta_file);
+	g_free(shape->owned_json_file);
+	g_strfreev(shape->owned_decode_outputs);
 	clear_shape_error(shape);
 	memset(shape, 0, sizeof(*shape));
+}
+
+static int normalize_optional_path(struct cli_command_shape *shape,
+				   const char *raw_path,
+				   gchar **owned_slot,
+				   const char **const_slot,
+				   const char *option_label)
+{
+	const char *err = NULL;
+
+	if (!has_text(raw_path))
+		return 0;
+	if (cli_support_path_normalize(raw_path, owned_slot, &err) != 0) {
+		return set_shape_error(shape, shape->command_name ? shape->command_name : "command",
+				       "invalid %s path \"%s\": %s",
+				       option_label, raw_path,
+				       err ? err : "invalid path");
+	}
+	*const_slot = *owned_slot;
+	return 0;
 }
 
 int cli_command_shape_build(struct cli_command_shape *shape,
@@ -194,6 +220,7 @@ int cli_command_shape_build(struct cli_command_shape *shape,
 	cli_command_shape_clear(shape);
 	shape->opts = opts;
 	shape->driver_spec = opts->drv;
+	shape->serial = opts->serial;
 	shape->input_file = opts->input_file;
 	shape->output_file = opts->output_file;
 	shape->meta_file = opts->meta_file;
@@ -210,6 +237,38 @@ int cli_command_shape_build(struct cli_command_shape *shape,
 	shape->config_count = strv_length_nullable(opts->configs);
 	shape->pd_stack_count = strv_length_nullable(opts->pd_stacks);
 	shape->decode_output_count = strv_length_nullable(opts->decode_outputs);
+
+	if (normalize_optional_path(shape, opts->json_file,
+				    &shape->owned_json_file, &shape->json_file,
+				    "--json") != 0 ||
+	    normalize_optional_path(shape, opts->meta_file,
+				    &shape->owned_meta_file, &shape->meta_file,
+				    "--meta") != 0 ||
+	    normalize_optional_path(shape, opts->input_file,
+				    &shape->owned_input_file, &shape->input_file,
+				    "-i/--input-file") != 0 ||
+	    normalize_optional_path(shape, opts->output_file,
+				    &shape->owned_output_file, &shape->output_file,
+				    "-o/--output-file") != 0)
+		return -1;
+
+	if (shape->decode_output_count > 0) {
+		shape->owned_decode_outputs =
+			g_new0(gchar *, shape->decode_output_count + 1);
+		for (guint i = 0; i < shape->decode_output_count; i++) {
+			const char *err = NULL;
+
+			if (cli_support_path_normalize(opts->decode_outputs[i],
+						       &shape->owned_decode_outputs[i],
+						       &err) != 0) {
+				return set_shape_error(shape, "decode",
+						       "invalid --decode-output path \"%s\": %s",
+						       opts->decode_outputs[i],
+						       err ? err : "invalid path");
+			}
+		}
+		shape->decode_outputs = shape->owned_decode_outputs;
+	}
 
 	selector_count = (opts->scan_devs ? 1U : 0U) +
 			 (opts->show ? 1U : 0U) +

@@ -21,6 +21,8 @@ void cli_command_option_state_clear(struct cli_option_state *state)
 
 	g_free(state->drv);
 	state->drv = NULL;
+	g_free(state->serial);
+	state->serial = NULL;
 	g_free(state->input_file);
 	state->input_file = NULL;
 	g_strfreev(state->configs);
@@ -102,7 +104,8 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 		OPT_JSON,
 		OPT_TRIG_POS,
 		OPT_DECODE_START,
-		OPT_DECODE_END
+		OPT_DECODE_END,
+		OPT_SERIAL
 	};
 
 	static const struct option long_options[] = {
@@ -111,6 +114,7 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 		{ "get", required_argument, NULL, OPT_GET },
 		{ "set", no_argument, NULL, OPT_SET },
 		{ "driver", required_argument, NULL, 'd' },
+		{ "serial", required_argument, NULL, OPT_SERIAL },
 		{ "input-file", required_argument, NULL, 'i' },
 		{ "config", required_argument, NULL, 'c' },
 		{ "protocol-decoders", required_argument, NULL, 'P' },
@@ -150,6 +154,10 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 			break;
 		case 'd':
 			if (set_single_option(&opts->drv, optarg, "--driver/-d") != 0)
+				return 1;
+			break;
+		case OPT_SERIAL:
+			if (set_single_option(&opts->serial, optarg, "--serial") != 0)
 				return 1;
 			break;
 		case 'i':
@@ -259,7 +267,8 @@ void cli_command_options_show_help(const struct cli_option_state *opts)
 		"  --show                  Show selected device details.\n"
 		"  --get ARG               Get device option(s).\n"
 		"  --set                   Set device option(s) only.\n"
-		"  -d, --driver SPEC       Device driver spec (driver[:conn=...]).\n"
+		"  -d, --driver SPEC       Device driver spec (driver[:serial=...][:conn=...]).\n"
+		"  --serial ID             Select device by USB serial or USB port path.\n"
 		"  -i, --input-file FILE   Offline input session file (.dsl/.sr only in stage-1).\n"
 		"  -c, --config ARG        Device option(s) key=value[:key=value...].\n"
 		"  -P, --protocol-decoders STACK\n"

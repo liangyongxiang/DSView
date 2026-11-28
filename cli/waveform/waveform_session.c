@@ -5,6 +5,7 @@
 #include "channel_selection_state.h"
 #include "command_internal.h"
 #include "command_result.h"
+#include "path_normalize.h"
 #include "shape.h"
 #include "runtime.h"
 #include "device_config.h"
@@ -25,6 +26,9 @@ struct capture_runtime_state {
 	pthread_cond_t cond;
 	volatile int done;
 	volatile int error;
+	volatile int overflow;
+	volatile int sampling_started;
+	volatile int archive_write_error;
 	uint64_t sample_bytes;
 	int unitsize;
 	uint64_t limit_samples;
@@ -32,6 +36,13 @@ struct capture_runtime_state {
 	const struct channel_selection_state *channel_state;
 	uint8_t cross_leftover[MAX_CH * 8];
 	size_t cross_leftover_len;
+	int active_slot[MAX_CH];
+	int active_bit[MAX_CH];
+	int active_count;
+	uint8_t *batch_buf;
+	size_t batch_buf_cap;
+	char started_at[40];
+	uint64_t started_at_ms;
 };
 
 struct capture_callback_bridge {
@@ -45,9 +56,129 @@ enum {
 	PARALLEL_EMIT_BATCH_GROUPS = 1024
 };
 
+static pthread_mutex_t capture_bridge_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct capture_callback_bridge capture_bridge = {
 	.stream_mode = CLI_STREAM_CAPTURE,
 };
+static gint stdin_watcher_generation = 0;
+
+const char *cli_waveform_session_stop_reason_name(
+	enum cli_capture_stop_reason reason)
+{
+	switch (reason) {
+	case CLI_STOP_REASON_USER_STOP:
+		return "user_stop";
+	case CLI_STOP_REASON_DURATION_REACHED:
+		return "duration_reached";
+	case CLI_STOP_REASON_DEVICE_LIMIT:
+		return "device_limit";
+	case CLI_STOP_REASON_ERROR:
+		return "error";
+	case CLI_STOP_REASON_NONE:
+	default:
+		return "error";
+	}
+}
+
+enum cli_capture_stop_reason cli_waveform_session_classify_stop_reason(
+	int session_error,
+	int user_stop_requested,
+	int device_overflow,
+	uint64_t sample_count,
+	uint64_t expected_samples)
+{
+	if (session_error)
+		return CLI_STOP_REASON_ERROR;
+	if (user_stop_requested)
+		return CLI_STOP_REASON_USER_STOP;
+	if (device_overflow)
+		return CLI_STOP_REASON_DEVICE_LIMIT;
+	if (cli_device_config_capture_is_truncated(sample_count,
+						   expected_samples, 0))
+		return CLI_STOP_REASON_DEVICE_LIMIT;
+	return CLI_STOP_REASON_DURATION_REACHED;
+}
+
+static uint64_t samples_to_duration_ms(uint64_t sample_count,
+				       uint64_t samplerate)
+{
+	if (!samplerate)
+		return 0;
+	return (sample_count / samplerate) * 1000ULL +
+	       ((sample_count % samplerate) * 1000ULL) / samplerate;
+}
+
+static void format_utc_timestamp_ms(char *buf, size_t buf_sz,
+				    uint64_t *epoch_ms_out)
+{
+	gint64 real_us = g_get_real_time();
+	time_t secs = (time_t)(real_us / 1000000LL);
+	int ms = (int)((real_us % 1000000LL) / 1000LL);
+	struct tm tm_utc;
+
+	if (ms < 0)
+		ms = 0;
+	if (epoch_ms_out)
+		*epoch_ms_out = real_us > 0 ? (uint64_t)(real_us / 1000LL) : 0ULL;
+
+	memset(&tm_utc, 0, sizeof(tm_utc));
+#ifdef _WIN32
+	gmtime_s(&tm_utc, &secs);
+#else
+	gmtime_r(&secs, &tm_utc);
+#endif
+	snprintf(buf, buf_sz, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+		 tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+		 tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, ms);
+}
+
+static gpointer stdin_stop_watcher_proc(gpointer data)
+{
+	gint my_gen = GPOINTER_TO_INT(data);
+	char line[128];
+
+	while (g_atomic_int_get(&stdin_watcher_generation) == my_gen) {
+		char *trimmed;
+
+		if (!fgets(line, sizeof(line), stdin))
+			break;
+		if (g_atomic_int_get(&stdin_watcher_generation) != my_gen)
+			break;
+		trimmed = g_strstrip(line);
+		if (g_ascii_strcasecmp(trimmed, "stop") == 0 ||
+		    g_ascii_strcasecmp(trimmed, "quit") == 0) {
+			cli_command_request_user_stop();
+			break;
+		}
+	}
+	return NULL;
+}
+
+static void start_stdin_stop_watcher(void)
+{
+	gint gen = g_atomic_int_add(&stdin_watcher_generation, 1) + 1;
+	GThread *th = g_thread_new("stdin_stop", stdin_stop_watcher_proc,
+				   GINT_TO_POINTER(gen));
+
+	if (th)
+		g_thread_unref(th);
+}
+
+static void stop_stdin_stop_watcher(void)
+{
+	g_atomic_int_inc(&stdin_watcher_generation);
+}
+
+void cli_waveform_session_wake_user_stop(void)
+{
+	pthread_mutex_lock(&capture_bridge_mutex);
+	if (capture_bridge.runtime) {
+		pthread_mutex_lock(&capture_bridge.runtime->mutex);
+		pthread_cond_signal(&capture_bridge.runtime->cond);
+		pthread_mutex_unlock(&capture_bridge.runtime->mutex);
+	}
+	pthread_mutex_unlock(&capture_bridge_mutex);
+}
 
 static int write_command_error(const char *path, const char *command,
 			       const char *error_text)
@@ -57,24 +188,42 @@ static int write_command_error(const char *path, const char *command,
 	return 1;
 }
 
-static void write_capture_success(const char *json_path, const char *meta_file,
+static void write_capture_outcome(const char *json_path, const char *meta_file,
 				  const char *format_id,
 				  const char *output_file,
 				  const struct channel_selection_state *channel_state,
-				  uint64_t samplerate, uint64_t n_samples,
-				  int unitsize)
+				  uint64_t samplerate, int unitsize,
+				  const struct cli_waveform_session_result *session_result,
+				  gboolean success,
+				  const char *error_text)
 {
 	struct cli_capture_result capture_result;
+	const char *reason_name = cli_waveform_session_stop_reason_name(
+		session_result ? session_result->stop_reason : CLI_STOP_REASON_ERROR);
+	uint64_t n_samples = session_result ? session_result->sample_count : 0ULL;
+	uint64_t duration_ms = samples_to_duration_ms(n_samples, samplerate);
+	const char *written_file = (session_result && session_result->file_written) ?
+		output_file : "";
 
-	if (meta_file && *meta_file)
+	if (session_result && session_result->file_written &&
+	    meta_file && *meta_file)
 		cli_waveform_archive_write_metadata(LOGIC, channel_state,
 						    meta_file, samplerate,
 						    n_samples, unitsize);
 
-	printf("Captured %llu logic samples to %s\n",
-	       (unsigned long long)n_samples, output_file);
-	if (meta_file && *meta_file)
-		printf("Metadata: %s\n", meta_file);
+	if (success) {
+		printf("Captured %llu logic samples to %s\n",
+		       (unsigned long long)n_samples, output_file);
+		if (meta_file && *meta_file)
+			printf("Metadata: %s\n", meta_file);
+	}
+	printf("[CAPTURE] done stop_reason=%s samples=%llu samplerate=%llu duration_ms=%llu file=%s\n",
+	       reason_name,
+	       (unsigned long long)n_samples,
+	       (unsigned long long)samplerate,
+	       (unsigned long long)duration_ms,
+	       written_file ? written_file : "");
+	fflush(stdout);
 
 	memset(&capture_result, 0, sizeof(capture_result));
 	capture_result.mode = "logic";
@@ -82,9 +231,17 @@ static void write_capture_success(const char *json_path, const char *meta_file,
 	capture_result.samples = n_samples;
 	capture_result.samplerate = samplerate;
 	capture_result.unitsize = unitsize;
-	capture_result.file = output_file;
-	capture_result.meta = meta_file;
-	cli_support_command_result_write_capture_json(json_path, &capture_result);
+	capture_result.file = written_file;
+	capture_result.meta = (session_result && session_result->file_written) ?
+		meta_file : NULL;
+	capture_result.stop_reason = reason_name;
+	capture_result.duration_ms = duration_ms;
+	capture_result.started_at = (session_result && session_result->started_at[0]) ?
+		session_result->started_at : NULL;
+	capture_result.started_at_ms = session_result ?
+		session_result->started_at_ms : 0ULL;
+	cli_support_command_result_write_capture_result_json(
+		json_path, success, &capture_result, error_text);
 }
 
 static void write_export_success(const char *json_path, const char *input_file,
@@ -115,6 +272,9 @@ static void capture_state_reset_runtime(struct capture_runtime_state *state)
 
 	state->done = 0;
 	state->error = 0;
+	state->overflow = 0;
+	state->sampling_started = 0;
+	state->archive_write_error = 0;
 	state->sample_bytes = 0;
 	state->unitsize = 2;
 	state->limit_samples = 0;
@@ -122,6 +282,20 @@ static void capture_state_reset_runtime(struct capture_runtime_state *state)
 	state->channel_state = NULL;
 	memset(state->cross_leftover, 0, sizeof(state->cross_leftover));
 	state->cross_leftover_len = 0;
+	state->active_count = 0;
+	state->started_at[0] = '\0';
+	state->started_at_ms = 0;
+}
+
+static void capture_state_destroy(struct capture_runtime_state *state)
+{
+	if (!state)
+		return;
+	g_free(state->batch_buf);
+	state->batch_buf = NULL;
+	state->batch_buf_cap = 0;
+	pthread_cond_destroy(&state->cond);
+	pthread_mutex_destroy(&state->mutex);
 }
 
 static void capture_state_init(struct capture_runtime_state *state)
@@ -139,9 +313,11 @@ static void bind_capture_runtime(struct capture_runtime_state *runtime,
 				 struct cli_waveform_archive *archive,
 				 struct decode_runtime *decode_runtime)
 {
+	pthread_mutex_lock(&capture_bridge_mutex);
 	capture_bridge.runtime = runtime;
 	capture_bridge.archive = archive;
 	capture_bridge.decode_runtime = decode_runtime;
+	pthread_mutex_unlock(&capture_bridge_mutex);
 }
 
 void cli_waveform_session_bind_decode_runtime(
@@ -152,10 +328,12 @@ void cli_waveform_session_bind_decode_runtime(
 
 void cli_waveform_session_unbind_decode_runtime(void)
 {
+	pthread_mutex_lock(&capture_bridge_mutex);
 	capture_bridge.runtime = NULL;
 	capture_bridge.archive = NULL;
 	capture_bridge.decode_runtime = NULL;
 	capture_bridge.stream_mode = CLI_STREAM_CAPTURE;
+	pthread_mutex_unlock(&capture_bridge_mutex);
 }
 
 void cli_waveform_session_set_stream_mode(enum cli_stream_mode mode)
@@ -279,26 +457,26 @@ static void convert_one_group(struct capture_runtime_state *runtime,
 			      int unitsize,
 			      uint8_t *out)
 {
-	const struct channel_selection_state *channel_state =
-	    runtime->channel_state;
-
+	(void)nch;
 	memset(out, 0, (size_t)(64 * unitsize));
 
-	for (int ch = 0; ch < nch; ch++) {
+	for (int idx = 0; idx < runtime->active_count; idx++) {
+		int ch = runtime->active_slot[idx];
+		int bit = runtime->active_bit[idx];
 		const uint8_t *ch_bytes = gp + ch * 8;
-		int bit = cli_source_channel_selection_output_bit_for_source_slot(channel_state,
-							       ch);
+		int out_byte_off = bit >> 3;
+		uint8_t out_mask = (uint8_t)(1U << (bit & 7));
 
-		if (bit < 0)
-			continue;
+		for (int byte_idx = 0; byte_idx < 8; byte_idx++) {
+			uint8_t v = ch_bytes[byte_idx];
+			int base = byte_idx << 3;
 
-		for (int b = 0; b < 64; b++) {
-			int byte_idx = b / 8;
-			int bit_idx = b % 8;
-
-			if (ch_bytes[byte_idx] & (1 << bit_idx))
-				out[b * unitsize + bit / 8]
-				    |= (uint8_t)(1 << (bit % 8));
+			if (!v)
+				continue;
+			for (int bit_idx = 0; bit_idx < 8; bit_idx++) {
+				if (v & (1U << bit_idx))
+					out[(base + bit_idx) * unitsize + out_byte_off] |= out_mask;
+			}
 		}
 	}
 }
@@ -312,27 +490,27 @@ static int emit_parallel_groups(struct capture_runtime_state *runtime,
 {
 	size_t grp_in = (size_t)nch * 8U;
 	size_t batch_bytes;
-	uint8_t *batch;
-	int ret;
 
 	if (group_count == 0)
 		return SR_OK;
 
 	batch_bytes = group_count * (size_t)64 * (size_t)unitsize;
-	batch = g_malloc(batch_bytes);
-	if (!batch)
-		return SR_ERR_MALLOC;
+	if (batch_bytes > runtime->batch_buf_cap) {
+		uint8_t *grown = g_realloc(runtime->batch_buf, batch_bytes);
+		if (!grown)
+			return SR_ERR_MALLOC;
+		runtime->batch_buf = grown;
+		runtime->batch_buf_cap = batch_bytes;
+	}
 
 	for (size_t group = 0; group < group_count; group++) {
 		convert_one_group(runtime, src + (group * grp_in), nch, unitsize,
-				  batch + (group * (size_t)64 * (size_t)unitsize));
+				  runtime->batch_buf + (group * (size_t)64 * (size_t)unitsize));
 	}
 
-	ret = emit_logic_payload(runtime, archive, batch,
-				 (uint64_t)batch_bytes,
-				 (uint16_t)unitsize);
-	g_free(batch);
-	return ret;
+	return emit_logic_payload(runtime, archive, runtime->batch_buf,
+				  (uint64_t)batch_bytes,
+				  (uint16_t)unitsize);
 }
 
 static void cross_to_parallel(struct capture_runtime_state *runtime,
@@ -412,11 +590,27 @@ static void capture_datafeed_callback(const struct sr_dev_inst *sdi,
 
 	(void)sdi;
 	if (packet->type == SR_DF_HEADER) {
-		/* sigrok session start; sampling has begun. Emit a tag so a
-		 * parent process can block until this point instead of
-		 * sleeping for a fixed pad. */
-		printf("[CAPTURE] sampling-started\n");
+		char ts_buf[40];
+		uint64_t epoch_ms = 0;
+
+		format_utc_timestamp_ms(ts_buf, sizeof(ts_buf), &epoch_ms);
+		pthread_mutex_lock(&runtime->mutex);
+		snprintf(runtime->started_at, sizeof(runtime->started_at), "%s", ts_buf);
+		runtime->started_at_ms = epoch_ms;
+		runtime->sampling_started = 1;
+		pthread_cond_signal(&runtime->cond);
+		pthread_mutex_unlock(&runtime->mutex);
+		printf("[CAPTURE] sampling-started ts=%s epoch_ms=%llu\n",
+		       ts_buf, (unsigned long long)epoch_ms);
 		fflush(stdout);
+	}
+	if (packet->type == SR_DF_OVERFLOW) {
+		pthread_mutex_lock(&runtime->mutex);
+		runtime->overflow = 1;
+		runtime->done = 1;
+		pthread_cond_signal(&runtime->cond);
+		pthread_mutex_unlock(&runtime->mutex);
+		return;
 	}
 	if (packet->type == SR_DF_LOGIC && archive) {
 		const struct sr_datafeed_logic *logic =
@@ -437,6 +631,7 @@ static void capture_datafeed_callback(const struct sr_dev_inst *sdi,
 				pthread_mutex_lock(&runtime->mutex);
 				runtime->done = 1;
 				runtime->error = 1;
+				runtime->archive_write_error = 1;
 				pthread_cond_signal(&runtime->cond);
 				pthread_mutex_unlock(&runtime->mutex);
 			}
@@ -547,7 +742,8 @@ static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 	int use_wall_deadline =
 	    source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE &&
 	    time_msec > 0;
-	int wall_stop_requested = 0;
+	int wall_deadline_armed = 0;
+	int stop_requested = 0;
 	uint64_t guard_timeout_msec;
 
 	guard_timeout_msec = cli_waveform_session_guard_timeout_msec(
@@ -555,51 +751,79 @@ static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 		time_msec, samplerate, limit_samples);
 	clock_gettime(CLOCK_REALTIME, &guard_deadline);
 	timespec_add_msec(&guard_deadline, guard_timeout_msec);
-	if (use_wall_deadline) {
-		clock_gettime(CLOCK_REALTIME, &wall_deadline);
-		timespec_add_msec(&wall_deadline, time_msec);
-	}
 
 	while (!runtime->done) {
+		struct timespec now;
 		struct timespec wait_deadline;
+		struct timespec poll_deadline;
 		int wait_rc;
 
-		wait_deadline.tv_sec = guard_deadline.tv_sec;
-		wait_deadline.tv_nsec = guard_deadline.tv_nsec;
-		if (use_wall_deadline && !wall_stop_requested &&
-		    timespec_cmp(&wall_deadline, &wait_deadline) < 0) {
-			wait_deadline.tv_sec = wall_deadline.tv_sec;
-			wait_deadline.tv_nsec = wall_deadline.tv_nsec;
-		}
-		if (use_wall_deadline && wall_stop_requested &&
-		    timespec_cmp(&stop_deadline, &wait_deadline) < 0) {
-			wait_deadline.tv_sec = stop_deadline.tv_sec;
-			wait_deadline.tv_nsec = stop_deadline.tv_nsec;
+		clock_gettime(CLOCK_REALTIME, &now);
+
+		if (use_wall_deadline && !wall_deadline_armed &&
+		    runtime->sampling_started) {
+			wall_deadline = now;
+			timespec_add_msec(&wall_deadline, time_msec);
+			wall_deadline_armed = 1;
 		}
 
-		wait_rc = pthread_cond_timedwait(&runtime->cond,
-					       &runtime->mutex,
-					       &wait_deadline);
-		if (wait_rc != ETIMEDOUT)
-			continue;
-
-		if (use_wall_deadline && !wall_stop_requested) {
+		if (!stop_requested &&
+		    source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE &&
+		    cli_command_user_stop_requested()) {
 			pthread_mutex_unlock(&runtime->mutex);
 			ds_stop_collect();
 			pthread_mutex_lock(&runtime->mutex);
 			if (stop_collect_called)
 				*stop_collect_called = 1;
-			wall_stop_requested = 1;
+			stop_requested = 1;
 			clock_gettime(CLOCK_REALTIME, &stop_deadline);
 			timespec_add_msec(&stop_deadline, 10000);
 			continue;
 		}
 
-		runtime->error = 1;
-		if (stream_mode == CLI_STREAM_DECODE)
-			fprintf(stderr,
-				"live protocol decode timed out waiting for stream end\n");
-		break;
+		if (use_wall_deadline && wall_deadline_armed && !stop_requested &&
+		    timespec_cmp(&now, &wall_deadline) >= 0) {
+			pthread_mutex_unlock(&runtime->mutex);
+			ds_stop_collect();
+			pthread_mutex_lock(&runtime->mutex);
+			if (stop_collect_called)
+				*stop_collect_called = 1;
+			stop_requested = 1;
+			clock_gettime(CLOCK_REALTIME, &stop_deadline);
+			timespec_add_msec(&stop_deadline, 10000);
+			continue;
+		}
+
+		if (stop_requested && timespec_cmp(&now, &stop_deadline) >= 0) {
+			runtime->error = 1;
+			break;
+		}
+		if (timespec_cmp(&now, &guard_deadline) >= 0) {
+			runtime->error = 1;
+			if (stream_mode == CLI_STREAM_DECODE)
+				fprintf(stderr,
+					"live protocol decode timed out waiting for stream end\n");
+			break;
+		}
+
+		wait_deadline = guard_deadline;
+		if (use_wall_deadline && wall_deadline_armed && !stop_requested &&
+		    timespec_cmp(&wall_deadline, &wait_deadline) < 0)
+			wait_deadline = wall_deadline;
+		if (stop_requested &&
+		    timespec_cmp(&stop_deadline, &wait_deadline) < 0)
+			wait_deadline = stop_deadline;
+		if (source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE) {
+			poll_deadline = now;
+			timespec_add_msec(&poll_deadline, 20);
+			if (timespec_cmp(&poll_deadline, &wait_deadline) < 0)
+				wait_deadline = poll_deadline;
+		}
+
+		wait_rc = pthread_cond_timedwait(&runtime->cond,
+					       &runtime->mutex,
+					       &wait_deadline);
+		(void)wait_rc;
 	}
 
 	return runtime->error ? -1 : 0;
@@ -618,6 +842,8 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	int stream_bound = 0;
 	int collect_started = 0;
 	int mutex_locked = 0;
+	int stdin_watcher_started = 0;
+	int runtime_inited = 0;
 	int rc = -1;
 
 	if (result)
@@ -647,10 +873,21 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	}
 
 	capture_state_init(runtime);
+	runtime_inited = 1;
 	runtime->channel_state = request->channel_state;
 	runtime->limit_samples = request->limit_samples;
 	runtime->unitsize = request->unitsize;
 	runtime->hw_nch = request->hw_nch;
+	for (int ch = 0; ch < request->hw_nch && ch < MAX_CH; ch++) {
+		int bit = cli_source_channel_selection_output_bit_for_source_slot(
+			request->channel_state, ch);
+		if (bit >= 0) {
+			runtime->active_slot[runtime->active_count] = ch;
+			runtime->active_bit[runtime->active_count] = bit;
+			runtime->active_count++;
+		}
+	}
+
 	memset(&archive_request, 0, sizeof(archive_request));
 	archive_request.output_kind = request->output_kind;
 	archive_request.channel_state = request->channel_state;
@@ -667,6 +904,11 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 			     request->decode_runtime : NULL);
 	cli_waveform_session_set_stream_mode(request->stream_mode);
 	stream_bound = 1;
+
+	if (request->source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE) {
+		start_stdin_stop_watcher();
+		stdin_watcher_started = 1;
+	}
 
 	pthread_mutex_lock(&runtime->mutex);
 	mutex_locked = 1;
@@ -690,6 +932,11 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 		ds_stop_collect();
 	collect_started = 0;
 
+	if (stdin_watcher_started) {
+		stop_stdin_stop_watcher();
+		stdin_watcher_started = 0;
+	}
+
 	cli_waveform_session_set_stream_mode(CLI_STREAM_CAPTURE);
 	cli_waveform_session_unbind_decode_runtime();
 	stream_bound = 0;
@@ -698,9 +945,20 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 		result->sample_bytes = runtime->sample_bytes;
 		result->sample_count = (uint64_t)request->unitsize > 0 ?
 		    runtime->sample_bytes / (uint64_t)request->unitsize : 0;
+		snprintf(result->started_at, sizeof(result->started_at), "%s",
+			 runtime->started_at);
+		result->started_at_ms = runtime->started_at_ms;
 	}
 
 	if (runtime->error) {
+		if (result && result->sample_count > 0 && !runtime->archive_write_error) {
+			const char *fin_err = NULL;
+
+			if (cli_waveform_archive_finalize(archive, &fin_err) == 0)
+				result->file_written = TRUE;
+		}
+		if (result)
+			result->stop_reason = CLI_STOP_REASON_ERROR;
 		if (!error_text) {
 			error_text = request->stream_mode == CLI_STREAM_DECODE ?
 			    "live protocol decode timed out waiting for stream end" :
@@ -709,37 +967,40 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 		goto done;
 	}
 
-	/* ★数据保全优先(2026-08-01): 落盘【先于】截断判定。
-	 * 原实现把截断判定放在 finalize 之前, 判定不过就 goto done —— 已经采到的
-	 * 数据【整份丢弃】。实测代价: 100MHz 请求 150s/200s/300s 各跑满全程后一律
-	 * exit 1 且无输出文件, 上百秒的波形白采; 而同条件 3s 采集(比例刚好过 90%)
-	 * 正常出文件。丢弃使"长采集必失败且无证据"，既浪费台架时间, 也让截断本身
-	 * 无法被离线诊断(拿不到实际样本数分布)。
-	 * 现在: 无论是否截断都先 finalize 落盘, 再做截断判定并按原语义报错退出
-	 * (rc 保持非 0, 显形不变)。故障可诊断, 数据不丢失。 */
-	if (cli_waveform_archive_finalize(archive, &error_text) != 0)
+	if (cli_waveform_archive_finalize(archive, &error_text) != 0) {
+		if (result)
+			result->stop_reason = CLI_STOP_REASON_ERROR;
 		goto done;
+	}
+	if (result)
+		result->file_written = TRUE;
 
-	/* F3(2026-07-27): 结束校验实际样本数 vs 期望 —— 不足 90% 即判截断,
-	 * 显形报错误退出(容差 10% 覆盖 Windows 漏尾率, F1 根治后可收紧到 2%)。
-	 * 豁免: 用户主动早停(CTRL_BREAK/SIGTERM, 见 main.c g_user_stop_requested)
-	 * —— 早停时样本必然少于整窗期望, 是合法用法(fast fail 保第一现场波形)
-	 * 而非截断故障, 已采数据必须照常落盘并 exit 0(2026-07-27 回归: 早停
-	 * 被判截断 → 不落盘 exit 1, vsf-bench la.stop 后续 decode 找不到文件)。 */
 	{
 		uint64_t expected = cli_device_config_capture_expected_samples(
 			request->limit_samples, request->samplerate,
 			request->time_msec);
-		if (result &&
-		    cli_device_config_capture_is_truncated(
-			    result->sample_count, expected,
-			    cli_command_user_stop_requested())) {
-			static char trunc_buf[160];
-			snprintf(trunc_buf, sizeof(trunc_buf),
-				 "capture truncated: got %llu samples, expected >= %llu (90%% of %llu)",
-				 (unsigned long long)result->sample_count,
-				 (unsigned long long)(expected - expected / 10ULL),
-				 (unsigned long long)expected);
+		int user_stop = request->source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE ?
+			cli_command_user_stop_requested() : 0;
+		enum cli_capture_stop_reason reason =
+			cli_waveform_session_classify_stop_reason(
+				0, user_stop, runtime->overflow,
+				result ? result->sample_count : 0ULL, expected);
+
+		if (result)
+			result->stop_reason = reason;
+		if (reason == CLI_STOP_REASON_DEVICE_LIMIT) {
+			static char trunc_buf[192];
+			if (runtime->overflow) {
+				snprintf(trunc_buf, sizeof(trunc_buf),
+					 "device buffer overflow: captured %llu samples before device limit",
+					 (unsigned long long)(result ? result->sample_count : 0ULL));
+			} else {
+				snprintf(trunc_buf, sizeof(trunc_buf),
+					 "capture stopped at device limit: got %llu samples, expected >= %llu (90%% of %llu)",
+					 (unsigned long long)(result ? result->sample_count : 0ULL),
+					 (unsigned long long)(expected - expected / 10ULL),
+					 (unsigned long long)expected);
+			}
 			error_text = trunc_buf;
 			goto done;
 		}
@@ -748,6 +1009,8 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	rc = 0;
 
 done:
+	if (stdin_watcher_started)
+		stop_stdin_stop_watcher();
 	if (mutex_locked)
 		pthread_mutex_unlock(&runtime->mutex);
 	if (collect_started && !stop_collect_called)
@@ -757,6 +1020,8 @@ done:
 		cli_waveform_session_unbind_decode_runtime();
 	}
 	cli_waveform_archive_destroy(archive);
+	if (runtime_inited)
+		capture_state_destroy(runtime);
 	if (error_text_out)
 		*error_text_out = error_text;
 	return rc;
@@ -802,6 +1067,17 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 	memset(&capture_config_request, 0, sizeof(capture_config_request));
 	memset(&capture_config_state, 0, sizeof(capture_config_state));
 
+	if (!use_decode_export &&
+	    cli_support_path_validate_output_target(output_file, &session_error) != 0) {
+		fprintf(stderr, "invalid output file \"%s\": %s\n",
+			output_file ? output_file : "",
+			session_error ? session_error : "invalid path");
+		rc = write_command_error(json_path, command_name,
+					 session_error ? session_error :
+					 "invalid output file");
+		goto done;
+	}
+
 	cli_source_channel_selection_reset_defaults(channel_state);
 	if (shape->channels &&
 	    cli_source_channel_selection_parse(channel_state, shape->channels) != 0) {
@@ -832,6 +1108,9 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 	if (cli_device_config_prepare_live_capture(&capture_config_request,
 						   &capture_config_state,
 						   &session_error) != 0) {
+		fprintf(stderr, "%s\n",
+			session_error ? session_error :
+			"failed to prepare live capture config");
 		rc = write_command_error(
 			json_path, command_name,
 			session_error ? session_error :
@@ -877,12 +1156,20 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 
 	if (cli_waveform_session_run(&session_request, &session_result,
 				     &session_error) != 0) {
-		rc = write_command_error(
-			json_path, command_name,
-			session_error ? session_error :
+		const char *err = session_error ? session_error :
 			(use_decode_export ?
 			 cli_decode_runtime_error_text(decode_runtime) :
-			 "capture error or timeout"));
+			 "capture error or timeout");
+		fprintf(stderr, "%s\n", err);
+		if (use_decode_export) {
+			rc = write_command_error(json_path, command_name, err);
+		} else {
+			write_capture_outcome(json_path, meta_file, format_id,
+					      output_file, channel_state,
+					      samplerate, logic_source.unitsize,
+					      &session_result, FALSE, err);
+			rc = 1;
+		}
 		goto done;
 	}
 
@@ -901,10 +1188,9 @@ int cli_waveform_session_run_live_command(const struct cli_command_shape *shape)
 		goto done;
 	}
 
-	write_capture_success(json_path, meta_file, format_id, output_file,
-			      channel_state, samplerate,
-			      session_result.sample_count,
-			      logic_source.unitsize);
+	write_capture_outcome(json_path, meta_file, format_id, output_file,
+			      channel_state, samplerate, logic_source.unitsize,
+			      &session_result, TRUE, NULL);
 	rc = 0;
 
 done:
@@ -952,6 +1238,15 @@ int cli_waveform_session_run_export_command(const struct cli_command_shape *shap
 	    cli_source_channel_selection_parse(channel_state, shape->channels) != 0) {
 		rc = write_command_error(json_path, "export",
 					 "invalid channel selection");
+		goto done;
+	}
+	if (cli_support_path_validate_output_target(output_file, &session_error) != 0) {
+		fprintf(stderr, "invalid output file \"%s\": %s\n",
+			output_file ? output_file : "",
+			session_error ? session_error : "invalid path");
+		rc = write_command_error(json_path, "export",
+					 session_error ? session_error :
+					 "invalid output file");
 		goto done;
 	}
 	if (!cli_device_selected_input_is_session(shape->input_file)) {

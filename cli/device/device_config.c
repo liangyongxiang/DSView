@@ -24,11 +24,43 @@ static const struct cli_config_spec cli_config_specs[] = {
 	{ NULL, 0, 0 }
 };
 
+enum {
+	CLI_VIRTUAL_KEY_MAX_SAMPLES = -100,
+	CLI_VIRTUAL_KEY_MAX_DURATION = -101,
+	CLI_VIRTUAL_KEY_MAX_SAMPLERATE = -102,
+	CLI_VIRTUAL_KEY_SAMPLERATES = -103,
+	CLI_VIRTUAL_KEY_HW_CHANNELS = -104,
+	CLI_VIRTUAL_KEY_HW_DEPTH = -105,
+};
+
+static const struct cli_config_spec cli_virtual_specs[] = {
+	{ "max_samples", CLI_VIRTUAL_KEY_MAX_SAMPLES, SR_T_CHAR },
+	{ "max_duration", CLI_VIRTUAL_KEY_MAX_DURATION, SR_T_CHAR },
+	{ "max_samplerate", CLI_VIRTUAL_KEY_MAX_SAMPLERATE, SR_T_CHAR },
+	{ "samplerates", CLI_VIRTUAL_KEY_SAMPLERATES, SR_T_CHAR },
+	{ "hw_channels", CLI_VIRTUAL_KEY_HW_CHANNELS, SR_T_CHAR },
+	{ "hw_depth", CLI_VIRTUAL_KEY_HW_DEPTH, SR_T_CHAR },
+	{ NULL, 0, 0 }
+};
+
 static const struct cli_config_spec *find_cli_config_spec(const char *name)
 {
 	for (int i = 0; cli_config_specs[i].name; i++) {
 		if (g_ascii_strcasecmp(cli_config_specs[i].name, name) == 0)
 			return &cli_config_specs[i];
+	}
+	return NULL;
+}
+
+static const struct cli_config_spec *find_cli_get_spec(const char *name)
+{
+	const struct cli_config_spec *spec = find_cli_config_spec(name);
+
+	if (spec)
+		return spec;
+	for (int i = 0; cli_virtual_specs[i].name; i++) {
+		if (g_ascii_strcasecmp(cli_virtual_specs[i].name, name) == 0)
+			return &cli_virtual_specs[i];
 	}
 	return NULL;
 }
@@ -182,7 +214,8 @@ static int visit_config_args(char **argsv, gboolean require_value,
 		while (g_hash_table_iter_next(&iter, &key, &value)) {
 			const char *name = (const char *)key;
 			const char *text = (const char *)value;
-			const struct cli_config_spec *spec = find_cli_config_spec(name);
+			const struct cli_config_spec *spec = require_value ?
+				find_cli_config_spec(name) : find_cli_get_spec(name);
 
 			if (!spec) {
 				fprintf(stderr, "unknown device option: %s\n", name);
@@ -239,6 +272,29 @@ static int apply_config_arg(const struct cli_config_spec *spec,
 	return 0;
 }
 
+static char *format_samplerate_list(const uint64_t *rates, size_t count)
+{
+	GString *buf = g_string_new(NULL);
+
+	for (size_t i = 0; i < count; i++) {
+		if (i > 0)
+			g_string_append_c(buf, ',');
+		if (rates[i] >= 1000000000ULL && rates[i] % 1000000000ULL == 0)
+			g_string_append_printf(buf, "%lluG",
+					       (unsigned long long)(rates[i] / 1000000000ULL));
+		else if (rates[i] >= 1000000ULL && rates[i] % 1000000ULL == 0)
+			g_string_append_printf(buf, "%lluM",
+					       (unsigned long long)(rates[i] / 1000000ULL));
+		else if (rates[i] >= 1000ULL && rates[i] % 1000ULL == 0)
+			g_string_append_printf(buf, "%lluK",
+					       (unsigned long long)(rates[i] / 1000ULL));
+		else
+			g_string_append_printf(buf, "%llu",
+					       (unsigned long long)rates[i]);
+	}
+	return g_string_free(buf, FALSE);
+}
+
 static int read_requested_config_arg(const struct cli_config_spec *spec,
 				     const char *name, const char *value,
 				     void *context, const char **error_text_out)
@@ -246,10 +302,55 @@ static int read_requested_config_arg(const struct cli_config_spec *spec,
 	struct cli_read_config_context *read_context =
 	    (struct cli_read_config_context *)context;
 	GVariant *current_value = NULL;
-	char *text;
+	char *text = NULL;
 
 	(void)value;
 	(void)error_text_out;
+
+	if (spec->key < 0) {
+		struct cli_device_limits limits;
+
+		memset(&limits, 0, sizeof(limits));
+		if (cli_device_config_query_limits(&limits) != 0) {
+			fprintf(stderr, "failed to get %s\n", name);
+			return 0;
+		}
+		switch (spec->key) {
+		case CLI_VIRTUAL_KEY_MAX_SAMPLES:
+			text = g_strdup_printf("%llu",
+					       (unsigned long long)limits.max_samples);
+			break;
+		case CLI_VIRTUAL_KEY_MAX_DURATION:
+			text = g_strdup_printf("%.3fs",
+					       (double)limits.max_duration_ms / 1000.0);
+			break;
+		case CLI_VIRTUAL_KEY_MAX_SAMPLERATE:
+			text = g_strdup_printf("%llu",
+					       (unsigned long long)limits.max_samplerate);
+			break;
+		case CLI_VIRTUAL_KEY_SAMPLERATES:
+			text = format_samplerate_list(limits.supported_samplerates,
+						      limits.supported_samplerate_count);
+			break;
+		case CLI_VIRTUAL_KEY_HW_CHANNELS:
+			text = g_strdup_printf("%d", limits.hw_channels);
+			break;
+		case CLI_VIRTUAL_KEY_HW_DEPTH:
+			text = g_strdup_printf("%llu",
+					       (unsigned long long)limits.hw_depth_samples);
+			break;
+		default:
+			break;
+		}
+		cli_device_limits_clear(&limits);
+		if (!text)
+			return 0;
+		printf("%s: %s\n", name, text);
+		cli_support_command_result_named_values_add(read_context->values, name,
+							 text);
+		g_free(text);
+		return 0;
+	}
 
 	if (cli_device_config_read_value(spec->key, &current_value) != SR_OK ||
 	    !current_value) {
@@ -436,12 +537,238 @@ int cli_device_config_read_requested_values(char **get_args,
 	return 0;
 }
 
+void cli_device_limits_clear(struct cli_device_limits *limits)
+{
+	if (!limits)
+		return;
+	g_free(limits->supported_samplerates);
+	memset(limits, 0, sizeof(*limits));
+}
+
+uint64_t cli_device_config_max_stream_samples(void)
+{
+	return ((uint64_t)0xFFFFFFFFULL << 4) & ~63ULL;
+}
+
+uint64_t cli_device_config_max_duration_ms(uint64_t max_samples,
+					   uint64_t samplerate)
+{
+	uint64_t secs;
+	uint64_t rem;
+
+	if (!max_samples || !samplerate)
+		return 0;
+	secs = max_samples / samplerate;
+	rem = max_samples % samplerate;
+	if (secs > UINT64_MAX / 1000ULL)
+		return UINT64_MAX;
+	return secs * 1000ULL + (rem * 1000ULL) / samplerate;
+}
+
+int cli_device_config_validate_samplerate_in_list(uint64_t requested_rate,
+						  const uint64_t *rates,
+						  size_t count,
+						  const char **error_text_out)
+{
+	static char rate_err_buf[512];
+	char *list_text;
+
+	if (error_text_out)
+		*error_text_out = NULL;
+	if (!requested_rate || !rates || count == 0)
+		return 0;
+
+	for (size_t i = 0; i < count; i++) {
+		if (rates[i] == requested_rate)
+			return 0;
+	}
+
+	list_text = format_samplerate_list(rates, count);
+	snprintf(rate_err_buf, sizeof(rate_err_buf),
+		 "unsupported samplerate %llu Hz for current channel mode (max %llu Hz); supported: %s",
+		 (unsigned long long)requested_rate,
+		 (unsigned long long)rates[count - 1],
+		 list_text ? list_text : "");
+	g_free(list_text);
+	if (error_text_out)
+		*error_text_out = rate_err_buf;
+	return -1;
+}
+
+int cli_device_config_check_sample_budget(uint64_t requested_samples,
+					  uint64_t max_samples,
+					  uint64_t samplerate,
+					  const char **error_text_out)
+{
+	static char limit_err_buf[256];
+	uint64_t max_dur_ms;
+
+	if (error_text_out)
+		*error_text_out = NULL;
+	if (!requested_samples || !max_samples || requested_samples <= max_samples)
+		return 0;
+
+	max_dur_ms = cli_device_config_max_duration_ms(max_samples, samplerate);
+	if (samplerate > 0 && max_dur_ms > 0) {
+		snprintf(limit_err_buf, sizeof(limit_err_buf),
+			 "requested %llu samples exceeds device limit %llu samples (max %.3fs at %llu Hz)",
+			 (unsigned long long)requested_samples,
+			 (unsigned long long)max_samples,
+			 (double)max_dur_ms / 1000.0,
+			 (unsigned long long)samplerate);
+	} else {
+		snprintf(limit_err_buf, sizeof(limit_err_buf),
+			 "requested %llu samples exceeds device limit %llu samples",
+			 (unsigned long long)requested_samples,
+			 (unsigned long long)max_samples);
+	}
+	if (error_text_out)
+		*error_text_out = limit_err_buf;
+	return -1;
+}
+
+int cli_device_config_query_limits(struct cli_device_limits *limits_out)
+{
+	GVariant *val = NULL;
+	GVariant *list_val = NULL;
+	gboolean has_hw_depth = FALSE;
+
+	if (!limits_out)
+		return -1;
+	memset(limits_out, 0, sizeof(*limits_out));
+
+	if (cli_device_config_read_u64(SR_CONF_SAMPLERATE,
+				       &limits_out->samplerate) != 0)
+		limits_out->samplerate = 0;
+
+	if (cli_device_config_read_value(SR_CONF_STREAM, &val) == SR_OK && val) {
+		limits_out->stream_mode = g_variant_get_boolean(val);
+		g_variant_unref(val);
+		val = NULL;
+	}
+	if (cli_device_config_read_value(SR_CONF_USB_SPEED, &val) == SR_OK && val) {
+		int spd = g_variant_get_int32(val);
+
+		if (spd == 4)
+			snprintf(limits_out->usb_speed, sizeof(limits_out->usb_speed), "SuperSpeed");
+		else if (spd == 3)
+			snprintf(limits_out->usb_speed, sizeof(limits_out->usb_speed), "HighSpeed");
+		else
+			snprintf(limits_out->usb_speed, sizeof(limits_out->usb_speed), "speed-%d", spd);
+		g_variant_unref(val);
+		val = NULL;
+	}
+	if (cli_device_config_read_value(SR_CONF_VLD_CH_NUM, &val) == SR_OK && val) {
+		limits_out->hw_channels = (int)g_variant_get_int16(val);
+		g_variant_unref(val);
+		val = NULL;
+	}
+	if (cli_device_config_read_u64(SR_CONF_HW_DEPTH,
+				       &limits_out->hw_depth_samples) == 0 &&
+	    limits_out->hw_depth_samples > 0) {
+		has_hw_depth = TRUE;
+	}
+
+	if (ds_get_actived_device_config_list(NULL, SR_CONF_SAMPLERATE,
+					      &list_val) == SR_OK && list_val) {
+		GVariant *rates_v = g_variant_lookup_value(list_val, "samplerates",
+							   G_VARIANT_TYPE("at"));
+		if (rates_v) {
+			gsize n = 0;
+			const uint64_t *arr = (const uint64_t *)
+				g_variant_get_fixed_array(rates_v, &n, sizeof(uint64_t));
+			if (arr && n > 0) {
+				limits_out->supported_samplerates =
+					g_malloc(n * sizeof(uint64_t));
+				memcpy(limits_out->supported_samplerates, arr,
+				       n * sizeof(uint64_t));
+				limits_out->supported_samplerate_count = (size_t)n;
+				limits_out->max_samplerate = arr[n - 1];
+			}
+			g_variant_unref(rates_v);
+		}
+		g_variant_unref(list_val);
+	}
+
+	if (has_hw_depth) {
+		limits_out->max_samples = limits_out->stream_mode ?
+			cli_device_config_max_stream_samples() :
+			limits_out->hw_depth_samples;
+		limits_out->max_duration_ms = cli_device_config_max_duration_ms(
+			limits_out->max_samples, limits_out->samplerate);
+		limits_out->valid = TRUE;
+	} else if (limits_out->supported_samplerate_count > 0) {
+		limits_out->valid = TRUE;
+	}
+
+	return 0;
+}
+
+int cli_device_config_validate_active_samplerate(uint64_t requested_rate,
+						 const char **error_text_out)
+{
+	struct cli_device_limits limits;
+	int rc;
+
+	if (error_text_out)
+		*error_text_out = NULL;
+	if (!requested_rate)
+		return 0;
+
+	if (cli_device_config_query_limits(&limits) != 0 ||
+	    limits.supported_samplerate_count == 0) {
+		cli_device_limits_clear(&limits);
+		return 0;
+	}
+
+	rc = cli_device_config_validate_samplerate_in_list(
+		requested_rate, limits.supported_samplerates,
+		limits.supported_samplerate_count, error_text_out);
+	cli_device_limits_clear(&limits);
+	return rc;
+}
+
+int cli_device_config_args_specify_samplerate(char **config_args,
+					      uint64_t *samplerate_out)
+{
+	int found = 0;
+
+	if (samplerate_out)
+		*samplerate_out = 0;
+	for (guint i = 0; config_args && config_args[i]; i++) {
+		GHashTable *args = cli_command_parse_generic_arg(
+			config_args[i], FALSE, "channel_group");
+		GHashTableIter iter;
+		gpointer key, value;
+
+		if (!args)
+			continue;
+		g_hash_table_iter_init(&iter, args);
+		while (g_hash_table_iter_next(&iter, &key, &value)) {
+			if (g_ascii_strcasecmp((const char *)key, "samplerate") == 0 &&
+			    value && *(const char *)value) {
+				uint64_t u64 = 0;
+
+				if (sr_parse_sizestring((const char *)value, &u64) == SR_OK) {
+					found = 1;
+					if (samplerate_out)
+						*samplerate_out = u64;
+				}
+			}
+		}
+		g_hash_table_destroy(args);
+	}
+	return found;
+}
+
 int cli_device_config_prepare_live_capture(
 	const struct cli_device_capture_config_request *request,
 	struct cli_device_capture_config_state *state_out,
 	const char **error_text_out)
 {
+	struct cli_device_limits limits;
 	uint64_t configured_limit_samples = 0;
+	uint64_t expected_samples = 0;
 
 	if (error_text_out)
 		*error_text_out = NULL;
@@ -453,6 +780,11 @@ int cli_device_config_prepare_live_capture(
 
 	state_out->hardware_limit_samples = 0;
 	state_out->runtime_limit_samples = 0;
+	state_out->device_max_samples = 0;
+
+	if (cli_device_config_query_limits(&limits) == 0 && limits.max_samples > 0)
+		state_out->device_max_samples = limits.max_samples;
+	cli_device_limits_clear(&limits);
 
 	if (request->requested_sample_limit > 0) {
 		state_out->hardware_limit_samples = request->requested_sample_limit;
@@ -472,6 +804,20 @@ int cli_device_config_prepare_live_capture(
 	if (request->requested_sample_limit == 0 && request->time_msec == 0)
 		state_out->runtime_limit_samples =
 		    state_out->hardware_limit_samples;
+
+	expected_samples = cli_device_config_capture_expected_samples(
+		request->requested_sample_limit, request->samplerate,
+		request->time_msec);
+	if (!expected_samples)
+		expected_samples = state_out->runtime_limit_samples;
+	if (state_out->device_max_samples > 0) {
+		if (cli_device_config_check_sample_budget(
+			expected_samples, state_out->device_max_samples,
+			request->samplerate, error_text_out) != 0)
+			return -1;
+		if (state_out->hardware_limit_samples > state_out->device_max_samples)
+			state_out->hardware_limit_samples = state_out->device_max_samples;
+	}
 
 	if (cli_device_config_set_u64(SR_CONF_LIMIT_SAMPLES,
 				      state_out->hardware_limit_samples) != 0) {

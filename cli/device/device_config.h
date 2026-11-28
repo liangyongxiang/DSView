@@ -16,7 +16,40 @@ struct cli_device_capture_config_request {
 struct cli_device_capture_config_state {
 	uint64_t hardware_limit_samples;
 	uint64_t runtime_limit_samples;
+	uint64_t device_max_samples;
 };
+
+struct cli_device_limits {
+	gboolean valid;
+	gboolean stream_mode;
+	char usb_speed[32];
+	int hw_channels;
+	uint64_t hw_depth_samples;
+	uint64_t samplerate;
+	uint64_t max_samplerate;
+	uint64_t max_samples;
+	uint64_t max_duration_ms;
+	uint64_t *supported_samplerates;
+	size_t supported_samplerate_count;
+};
+
+void cli_device_limits_clear(struct cli_device_limits *limits);
+uint64_t cli_device_config_max_stream_samples(void);
+uint64_t cli_device_config_max_duration_ms(uint64_t max_samples,
+					   uint64_t samplerate);
+int cli_device_config_validate_samplerate_in_list(uint64_t requested_rate,
+						  const uint64_t *rates,
+						  size_t count,
+						  const char **error_text_out);
+int cli_device_config_check_sample_budget(uint64_t requested_samples,
+					  uint64_t max_samples,
+					  uint64_t samplerate,
+					  const char **error_text_out);
+int cli_device_config_query_limits(struct cli_device_limits *limits_out);
+int cli_device_config_validate_active_samplerate(uint64_t requested_rate,
+						 const char **error_text_out);
+int cli_device_config_args_specify_samplerate(char **config_args,
+					      uint64_t *samplerate_out);
 
 int cli_device_config_read_value(int key, GVariant **value);
 int cli_device_config_read_u64(int key, uint64_t *value_out);

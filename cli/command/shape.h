@@ -23,6 +23,7 @@ struct cli_command_shape {
 	enum cli_command_kind kind;
 	const char *command_name;
 	const char *driver_spec;
+	const char *serial;
 	const char *input_file;
 	const char *output_file;
 	const char *output_format_id;
@@ -36,6 +37,11 @@ struct cli_command_shape {
 	gchar **configs;
 	gchar **pd_stacks;
 	gchar **decode_outputs;
+	gchar *owned_input_file;
+	gchar *owned_output_file;
+	gchar *owned_meta_file;
+	gchar *owned_json_file;
+	gchar **owned_decode_outputs;
 	guint get_count;
 	guint config_count;
 	guint pd_stack_count;

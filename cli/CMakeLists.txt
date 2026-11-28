@@ -124,6 +124,7 @@ add_executable(dsview-cli
     decode/summary.c
     support/command_result_json.c
     support/json.c
+    support/path_normalize.c
     ${_cli_lib_sources}
     ${_cli_decode_sources}
     ${_cli_common_sources}
@@ -140,6 +141,7 @@ add_executable(dsview-cli-command-shape-test
     tests/libsigrok_parse_stubs.c
     command/shape.c
     command/options.c
+    support/path_normalize.c
 )
 
 add_executable(dsview-cli-decode-stack-plan-test

@@ -76,16 +76,20 @@ GHashTable *cli_command_parse_generic_arg(const char *arg,
 	return hash;
 }
 
-void cli_command_parse_driver_spec(const char *driver_spec,
-		       char *driver_name, size_t driver_name_sz,
-		       char *conn, size_t conn_sz)
+void cli_command_parse_driver_spec_ex(const char *driver_spec,
+			  char *driver_name, size_t driver_name_sz,
+			  char *conn, size_t conn_sz,
+			  char *serial, size_t serial_sz)
 {
 	GHashTable *args;
 	char *text;
 
-	driver_name[0] = '\0';
+	if (driver_name && driver_name_sz > 0)
+		driver_name[0] = '\0';
 	if (conn && conn_sz > 0)
 		conn[0] = '\0';
+	if (serial && serial_sz > 0)
+		serial[0] = '\0';
 	if (!driver_spec || !*driver_spec)
 		return;
 
@@ -94,13 +98,26 @@ void cli_command_parse_driver_spec(const char *driver_spec,
 		return;
 
 	text = g_hash_table_lookup(args, "sigrok_key");
-	if (text)
+	if (text && driver_name && driver_name_sz > 0)
 		snprintf(driver_name, driver_name_sz, "%s", text);
 	if (conn && conn_sz > 0) {
 		text = g_hash_table_lookup(args, "conn");
 		if (text)
 			snprintf(conn, conn_sz, "%s", text);
 	}
+	if (serial && serial_sz > 0) {
+		text = g_hash_table_lookup(args, "serial");
+		if (text)
+			snprintf(serial, serial_sz, "%s", text);
+	}
 
 	g_hash_table_destroy(args);
+}
+
+void cli_command_parse_driver_spec(const char *driver_spec,
+		       char *driver_name, size_t driver_name_sz,
+		       char *conn, size_t conn_sz)
+{
+	cli_command_parse_driver_spec_ex(driver_spec, driver_name, driver_name_sz,
+					 conn, conn_sz, NULL, 0);
 }

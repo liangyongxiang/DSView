@@ -22,6 +22,8 @@ struct cli_logic_source {
 
 void cli_source_logic_init(struct cli_logic_source *source);
 void cli_source_logic_close(struct cli_logic_source *source);
+int cli_source_logic_select_channel_mode(
+	const struct channel_selection_state *channel_state);
 
 int cli_source_logic_open_live(struct cli_logic_source *source,
 			       const struct cli_command_shape *shape,
