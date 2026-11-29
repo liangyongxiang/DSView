@@ -21,15 +21,13 @@ CONFIG = bytes.fromhex(
     "07 05 81 02 40 00 00"
 )
 MS_OS_20 = bytes.fromhex(
-    "0a 00 00 00 00 00 03 06 2e 00"
-    "08 00 01 00 01 00 24 00"
-    "08 00 02 00 00 00 1c 00"
+    "0a 00 00 00 00 00 03 06 1e 00"
     "14 00 03 00 57 49 4e 55 53 42 00 00 00 00 00 00 00 00 00 00"
 )
 BOS = bytes.fromhex(
     "05 0f 21 00 01"
     "1c 10 05 00 df 60 dd d8 89 45 c7 4c 9c d2 65 9d 9e 64 8a 9f"
-    "00 00 03 06 2e 00 20 00"
+    "00 00 03 06 1e 00 20 00"
 )
 
 
@@ -75,6 +73,7 @@ def submit_reply(conn, seqnum, status=0, payload=b""):
         3, seqnum, 0, 0, 0, status, len(payload), 0, 0, 0, bytes(8),
     )
     conn.sendall(header + payload)
+    print(f"RET_SUBMIT seq={seqnum} status={status} length={len(payload)}", flush=True)
 
 
 class Server:
@@ -102,6 +101,7 @@ class Server:
             threading.Thread(target=self.handle, args=(conn, peer), daemon=True).start()
 
     def handle(self, conn, peer):
+        phase = "control-header"
         try:
             version, command, status = struct.unpack("!HHI", recv_exact(conn, 8))
             print(f"control peer={peer[0]} version={version:04x} command={command:04x}", flush=True)
@@ -109,28 +109,34 @@ class Server:
                 return
             if command == 0x8005:
                 conn.sendall(struct.pack("!HHII", VERSION, 0x0005, 0, 1) + device_info() + b"\xff\x00\x00\x00")
+                print(f"server close peer={peer[0]} phase=devlist-complete", flush=True)
                 return
             if command != 0x8003:
                 return
+            phase = "import-busid"
             bus_id = recv_exact(conn, 32).split(b"\0", 1)[0]
             if bus_id != BUS_ID:
                 conn.sendall(struct.pack("!HHI", VERSION, 0x0003, 1))
                 return
             conn.sendall(struct.pack("!HHI", VERSION, 0x0003, 0) + device_info())
-            self.urb_loop(conn)
+            phase = "urb"
+            self.urb_loop(conn, peer)
         except EOFError:
-            pass
+            print(f"EOF peer={peer[0]} phase={phase} remote client closed connection", flush=True)
         except Exception as exc:
             print(f"connection error: {exc!r}", flush=True)
         finally:
             conn.close()
 
-    def urb_loop(self, conn):
+    def urb_loop(self, conn, peer):
         while True:
             raw = recv_exact(conn, 48)
             command, seqnum, _devid, direction, endpoint = struct.unpack("!IIIII", raw[:20])
             if command == 2:
+                unlink_seqnum = struct.unpack("!I", raw[20:24])[0]
+                print(f"UNLINK peer={peer[0]} seq={seqnum} target={unlink_seqnum}", flush=True)
                 conn.sendall(struct.pack("!IIIIIi24s", 4, seqnum, 0, 0, 0, 0, bytes(24)))
+                print(f"RET_UNLINK seq={seqnum} status=0", flush=True)
                 continue
             if command != 1:
                 raise ValueError(f"unsupported URB command {command}")
@@ -138,16 +144,22 @@ class Server:
             if length < 0 or length > 1048576:
                 raise ValueError(f"invalid transfer length {length}")
             outgoing = recv_exact(conn, length) if direction == 0 and length else b""
+            setup = raw[40:48]
+            print(
+                f"SUBMIT peer={peer[0]} seq={seqnum} direction={direction} endpoint={endpoint} "
+                f"length={length} setup={setup.hex()}",
+                flush=True,
+            )
             if endpoint == 0:
-                self.control(conn, seqnum, raw[40:48], outgoing)
+                self.control(conn, seqnum, setup, outgoing)
             elif endpoint == 1 and direction == 0:
-                print(f"bulk OUT length={len(outgoing)}", flush=True)
+                print(f"bulk OUT seq={seqnum} length={len(outgoing)}", flush=True)
                 submit_reply(conn, seqnum)
             elif endpoint == 1 and direction == 1:
                 with self.lock:
                     payload = bytes((self.counter + i) & 0xff for i in range(length))
                     self.counter = (self.counter + length) & 0xff
-                print(f"bulk IN length={len(payload)}", flush=True)
+                print(f"bulk IN seq={seqnum} length={len(payload)}", flush=True)
                 submit_reply(conn, seqnum, payload=payload)
             else:
                 submit_reply(conn, seqnum, status=-32)
@@ -179,6 +191,12 @@ class Server:
             payload = b"\x00\x00"
         elif request_type & 0x80:
             status = -32
+        print(
+            f"CONTROL seq={seqnum} bmRequestType=0x{request_type:02x} bRequest=0x{request:02x} "
+            f"wValue=0x{value:04x} wIndex=0x{index:04x} wLength={length} "
+            f"outLength={len(outgoing)} status={status} returnLength={min(len(payload), length)}",
+            flush=True,
+        )
         submit_reply(conn, seqnum, status=status, payload=payload[:length])
 
 
@@ -219,8 +237,11 @@ def self_test():
         reply = recv_exact(conn, 48)
         assert struct.unpack("!ii", reply[20:28]) == (0, 512)
         assert recv_exact(conn, 512) == bytes(i & 0xff for i in range(512))
+        conn.sendall(struct.pack("!IIIIII24s", 2, 7, 0x00010001, 0, 0, 6, bytes(24)))
+        reply = recv_exact(conn, 48)
+        assert struct.unpack("!IIIIIi", reply[:24]) == (4, 7, 0, 0, 0, 0)
     server.sock.close()
-    print("self-test passed: devlist, import, descriptors, bulk OUT/IN", flush=True)
+    print("self-test passed: devlist, import, descriptors, bulk OUT/IN, unlink", flush=True)
 
 
 def main():
