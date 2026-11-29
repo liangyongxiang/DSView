@@ -244,15 +244,15 @@ jobs:
             $server = Start-Process -FilePath python -ArgumentList '-u','ci/dslogic-emu/usbip_dslogic.py' -RedirectStandardOutput dslogic-server-windows.log -RedirectStandardError dslogic-server-windows-error.log -PassThru
             $usbipPort = Attach-DsLogic
             Wait-WinUsb
-            & .\build.dir\dsview-cli.exe --scan -d DSLogic --json firmware-scan.json 2>&1 | Tee-Object -FilePath firmware-scan.log | Write-Host
-            $firmwareScanExit = $LASTEXITCODE
-            if ($firmwareScanExit -notin @(0, -1073741816)) { throw "firmware scan failed with $firmwareScanExit" }
+            $firmwareScan = Start-Process -FilePath .\build.dir\dsview-cli.exe -ArgumentList '--scan','-d','DSLogic','--json','firmware-scan.json' -RedirectStandardOutput firmware-scan.log -RedirectStandardError firmware-scan-error.log -PassThru
             for ($attempt = 1; $attempt -le 20; $attempt++) {
               if (Select-String -Path dslogic-server-windows.log -Pattern 'firmware-loaded bytes=8120' -Quiet) { break }
+              if ($firmwareScan.HasExited) { throw "firmware scan exited before upload completed: $($firmwareScan.ExitCode)" }
               Start-Sleep -Seconds 1
             }
             if (-not (Select-String -Path dslogic-server-windows.log -Pattern 'firmware-loaded bytes=8120' -Quiet)) { throw 'firmware upload was not observed' }
-            Write-Host "firmware upload passed: bytes=8120 scan_exit=$firmwareScanExit"
+            if (-not $firmwareScan.HasExited) { Stop-Process -Id $firmwareScan.Id -Force }
+            Write-Host 'firmware upload passed: bytes=8120'
             & $usbip detach -p $usbipPort
             if ($LASTEXITCODE -ne 0) { throw "usbip detach failed with $LASTEXITCODE" }
             $usbipPort = Attach-DsLogic
@@ -284,6 +284,7 @@ jobs:
             dslogic-server-windows.log
             dslogic-server-windows-error.log
             firmware-scan.log
+            firmware-scan-error.log
             loaded-scan.log
             capture.log
             capture.json
