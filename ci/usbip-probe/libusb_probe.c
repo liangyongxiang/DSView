@@ -1,13 +1,20 @@
 #include <libusb-1.0/libusb.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 static void print_result(const char *operation, int result) {
     printf("%s: result=%d name=%s\n", operation, result, libusb_error_name(result));
     fflush(stdout);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     libusb_context *context = NULL;
     libusb_device **devices = NULL;
     libusb_device_handle *handle = NULL;
@@ -16,14 +23,66 @@ int main(void) {
     unsigned char incoming[512];
     ssize_t count;
     int transferred = 0;
-    int result = libusb_init(&context);
+    int result;
+#ifndef _WIN32
+    int system_device = -1;
+    const char *system_device_path = NULL;
+
+    if (argc == 3 && strcmp(argv[1], "--sys-device") == 0) {
+        system_device_path = argv[2];
+        result = libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
+        print_result("libusb_set_option(NO_DEVICE_DISCOVERY)", result);
+        if (result < 0) {
+            return 1;
+        }
+        system_device = open(system_device_path, O_RDWR);
+        printf("open(%s): fd=%d errno=%d message=%s\n", system_device_path, system_device,
+               system_device < 0 ? errno : 0, system_device < 0 ? strerror(errno) : "success");
+        if (system_device < 0) {
+            return 1;
+        }
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [--sys-device /dev/bus/usb/BBB/DDD]\n", argv[0]);
+        return 2;
+    }
+#else
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s\n", argv[0]);
+        return 2;
+    }
+#endif
+
+    result = libusb_init(&context);
 
     print_result("libusb_init", result);
     if (result < 0) {
+#ifndef _WIN32
+        if (system_device >= 0) close(system_device);
+#endif
         return 1;
     }
     result = libusb_set_option(context, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_DEBUG);
     print_result("libusb_set_option(LOG_LEVEL=DEBUG)", result);
+#ifndef _WIN32
+    if (system_device >= 0) {
+        result = libusb_wrap_sys_device(context, (intptr_t)system_device, &handle);
+        print_result("libusb_wrap_sys_device", result);
+        if (result < 0) {
+            goto done;
+        }
+        result = libusb_get_device_descriptor(libusb_get_device(handle), &descriptor);
+        print_result("libusb_get_device_descriptor(wrapped)", result);
+        if (result < 0) {
+            goto done;
+        }
+        printf("wrapped device vid=%04x pid=%04x\n", descriptor.idVendor, descriptor.idProduct);
+        if (descriptor.idVendor != 0x1209 || descriptor.idProduct != 0x0001) {
+            result = LIBUSB_ERROR_NO_DEVICE;
+            goto done;
+        }
+        goto opened;
+    }
+#endif
     count = libusb_get_device_list(context, &devices);
     printf("libusb_get_device_list: count=%zd\n", count);
     if (count < 0) {
@@ -52,6 +111,7 @@ int main(void) {
         result = LIBUSB_ERROR_NO_DEVICE;
         goto done;
     }
+opened:
     result = libusb_claim_interface(handle, 0);
     print_result("libusb_claim_interface(0)", result);
     if (result < 0) {
@@ -94,7 +154,12 @@ done:
     if (handle) {
         libusb_close(handle);
     }
-    libusb_free_device_list(devices, 1);
+    if (devices) {
+        libusb_free_device_list(devices, 1);
+    }
     libusb_exit(context);
+#ifndef _WIN32
+    if (system_device >= 0) close(system_device);
+#endif
     return result < 0 ? 1 : result;
 }
