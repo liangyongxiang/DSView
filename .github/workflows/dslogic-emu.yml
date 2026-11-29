@@ -197,11 +197,12 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DPython3_EXECUTABLE="$MINGW_PREFIX/bin/python.exe"
           cmake --build build/dslogic-emu --target stage-build-dir --parallel
+          echo "MSYS2_UCRT64_BIN=$(cygpath -w "$MINGW_PREFIX/bin")" >> "$GITHUB_ENV"
       - name: Run DSLogic USB/IP end-to-end capture
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+          $env:Path = "$env:MSYS2_UCRT64_BIN;$env:Path"
           $usbip = "$env:ProgramFiles\USBip\usbip.exe"
           $instanceId = 'USB\VID_2A0E&PID_0001\DSLOGICCI'
           $server = $null
