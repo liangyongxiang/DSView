@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 import argparse
+import atexit
 import pathlib
+import signal
 import socket
 import struct
 import tempfile
 import threading
+import time
+import traceback
 
 
 VERSION = 0x0111
@@ -122,7 +126,14 @@ class Server:
                 return
             conn.sendall(struct.pack("!HHI", VERSION, 0x0003, 0) + device_info())
             phase = "urb"
-            self.urb_loop(conn, peer)
+            try:
+                self.urb_loop(conn, peer)
+            except EOFError:
+                raise
+            except BaseException as exc:
+                print(f"urb_loop BaseException peer={peer[0]}: {exc!r}", flush=True)
+                traceback.print_exc()
+                raise
         except EOFError:
             print(f"EOF peer={peer[0]} phase={phase} remote client closed connection", flush=True)
         except Exception as exc:
@@ -280,7 +291,18 @@ def main():
     server = Server(args.host, args.port)
     server.start()
     print(f"listening on {server.host}:{server.port} busid={BUS_ID.decode()} vid={VID:04x} pid={PID:04x}", flush=True)
-    threading.Event().wait()
+    atexit.register(lambda: print("atexit USB/IP server", flush=True))
+
+    def handle_signal(signum, _frame):
+        print(f"signal {signal.Signals(signum).name} USB/IP server", flush=True)
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGINT", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handle_signal)
+    while True:
+        time.sleep(1)
+        print(f"heartbeat active_threads={threading.active_count()}", flush=True)
 
 
 if __name__ == "__main__":
