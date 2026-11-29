@@ -49,6 +49,7 @@ jobs:
 
       - name: Collect and verify staged artifacts
         run: |
+          rm -rf release
           mkdir -p release
 
           for entry in build.dir/*; do
@@ -59,32 +60,53 @@ jobs:
             esac
           done
 
-          for dll in zlib1.dll libusb-1.0.dll libwinpthread-1.dll \
-                     libgcc_s_seh-1.dll libffi-8.dll libiconv-2.dll \
-                     libintl-8.dll libpcre2-8-0.dll libglib-2.0-0.dll; do
-            if [ -f "$MINGW_PREFIX/bin/$dll" ] && [ ! -f "release/$dll" ]; then
-              cp "$MINGW_PREFIX/bin/$dll" release/
-            fi
+          shopt -s nocasematch
+          is_system_dll() {
+            case "$1" in
+              API-MS-WIN-*|EXT-MS-WIN-*|KERNEL32.dll|KERNELBASE.dll|USER32.dll|SHELL32.dll|ole32.dll|oleaut32.dll|GDI32.dll|WINMM.dll|WS2_32.dll|ADVAPI32.dll|CRYPT32.dll|SECUR32.dll|RPCRT4.dll|SHLWAPI.dll|VERSION.dll|BCRYPT.dll|NTDLL.dll|SETUPAPI.dll|CFGMGR32.dll|PATHCCH.dll|IPHLPAPI.dll|USERENV.dll|VCRUNTIME140*|MSVCP140*|CONCRT140*|UCRTBASE.dll|MSVCRT.dll)
+                return 0 ;;
+              *)
+                return 1 ;;
+            esac
+          }
+
+          copied=1
+          while [ "$copied" -ne 0 ]; do
+            copied=0
+            for bin in release/dsview-cli.exe release/*.dll; do
+              [ -f "$bin" ] || continue
+              for dll in $(objdump -p "$bin" 2>/dev/null \
+                            | awk '/DLL Name:/ {print $3}'); do
+                if is_system_dll "$dll"; then
+                  continue
+                fi
+                if [ ! -f "release/$dll" ] && [ -f "$MINGW_PREFIX/bin/$dll" ]; then
+                  cp "$MINGW_PREFIX/bin/$dll" release/
+                  copied=1
+                fi
+              done
+            done
           done
 
           ls -la release/
 
           missing=0
-          shopt -s nocasematch
-          for dll in $(objdump -p release/dsview-cli.exe 2>/dev/null \
-                        | grep 'DLL Name:' \
-                        | awk '{print $3}'); do
-            case "$dll" in
-              *.dll)
-                case "$dll" in
-                  API-MS-WIN-*|EXT-MS-WIN-*|KERNEL32.dll|USER32.dll|SHELL32.dll|ole32.dll|oleaut32.dll|GDI32.dll|WINMM.dll|WS2_32.dll|ADVAPI32.dll|CRYPT32.dll|SECUR32.dll|RPCRT4.dll|VCRUNTIME140*|MSVCP140*|CONCRT140*|UCRTBASE.dll|MSVCRT.dll) ;;
-                  *) if [ ! -f "release/$dll" ]; then
-                       echo "MISSING: $dll"
-                       missing=1
-                     fi ;;
-                esac
-                ;;
-            esac
+          for bin in release/dsview-cli.exe release/*.dll; do
+            [ -f "$bin" ] || continue
+            for dll in $(objdump -p "$bin" 2>/dev/null \
+                          | awk '/DLL Name:/ {print $3}'); do
+              case "$dll" in
+                *.dll)
+                  if is_system_dll "$dll"; then
+                    continue
+                  fi
+                  if [ ! -f "release/$dll" ]; then
+                    echo "MISSING: $dll (needed by $(basename "$bin"))"
+                    missing=1
+                  fi
+                  ;;
+              esac
+            done
           done
           if [ "$missing" -ne 0 ]; then
             echo "::error::Release is missing DLLs required by dsview-cli.exe"

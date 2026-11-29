@@ -677,6 +677,8 @@ if(DSVIEW_CLI_STANDALONE)
             libgcc_s_seh-1.dll
             libffi-8.dll
             zlib1.dll
+            libz-1.dll
+            libusb-1.0.dll
             libglib-2.0-0.dll
             libwinpthread-1.dll
             libintl-8.dll
