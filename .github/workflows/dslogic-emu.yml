@@ -196,7 +196,7 @@ jobs:
           cmake -S cli -B build/dslogic-emu -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DPython3_EXECUTABLE="$MINGW_PREFIX/bin/python.exe"
-          cmake --build build/dslogic-emu --target dsview-cli --parallel
+          cmake --build build/dslogic-emu --target stage-build-dir --parallel
       - name: Run DSLogic USB/IP end-to-end capture
         shell: pwsh
         run: |
