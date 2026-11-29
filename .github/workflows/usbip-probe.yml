@@ -15,11 +15,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install USB/IP and libusb
+      - name: Check vhci_hcd kernel module
+        run: |
+          uname -a
+          sudo modprobe vhci_hcd
+          lsmod | grep '^vhci_hcd'
+      - name: Install USB/IP client and libusb
         run: |
           sudo apt-get update
-          sudo apt-get install -y usbip libusb-1.0-0-dev
-          sudo modprobe vhci_hcd
+          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" libusb-1.0-0-dev
+          command -v usbip
+          usbip --version
       - name: Start server and attach device
         run: |
           set -euxo pipefail
@@ -46,6 +52,13 @@ jobs:
           lsusb -v -d 1209:0001 || true
           sudo dmesg | tail -n 100 || true
           cat usbip-server.log || true
+      - name: Upload server log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: usbip-server-linux
+          path: usbip-server.log
+          if-no-files-found: warn
       - name: Detach and stop server
         if: always()
         run: |
@@ -100,9 +113,108 @@ jobs:
           if ($attach -notmatch 'port\s+(\d+)') { throw 'could not determine attached port' }
           "USBIP_PORT=$($Matches[1])" | Out-File -FilePath $env:GITHUB_ENV -Append
           & $usbip port
+      - name: Ensure WinUSB binding
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $usbip = "$env:ProgramFiles\USBip\usbip.exe"
+          function Get-ProbeService {
+            $device = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^USB\\VID_1209&PID_0001' } | Select-Object -First 1
+            if ($device) {
+              return Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_Service -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Data
+            }
+          }
+          for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            $service = Get-ProbeService
+            Write-Host "automatic WinUSB check $attempt service=$service"
+            if ($service -eq 'WinUSB') { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($service -eq 'WinUSB') {
+            Write-Host 'WinUSB binding path: ms-os-2.0'
+            'WINUSB_PATH=ms-os-2.0' | Out-File -FilePath $env:GITHUB_ENV -Append
+            exit 0
+          }
+          Write-Host 'MS OS 2.0 did not bind WinUSB; installing signed INF fallback'
+          $driverDir = Join-Path $env:RUNNER_TEMP 'usbip-probe-winusb'
+          New-Item -ItemType Directory -Path $driverDir -Force | Out-Null
+          $inf = @'
+          [Version]
+          Signature="$WINDOWS NT$"
+          Class=USBDevice
+          ClassGuid={88BAE032-5A81-49F0-BC3D-A4FF138216D6}
+          Provider=%Provider%
+          DriverVer=DRIVER_DATE,1.0.0.0
+          CatalogFile=usbip-probe.cat
+          PnpLockdown=1
+
+          [Manufacturer]
+          %Provider%=Models,NTamd64
+
+          [Models.NTamd64]
+          %Device%=USB_Install,USB\VID_1209&PID_0001
+
+          [USB_Install]
+          Include=winusb.inf
+          Needs=WINUSB.NT
+
+          [USB_Install.Services]
+          Include=winusb.inf
+          Needs=WINUSB.NT.Services
+
+          [USB_Install.HW]
+          AddReg=Device_AddReg
+
+          [Device_AddReg]
+          HKR,,DeviceInterfaceGUIDs,0x10000,"{0C15D503-D017-46CE-9016-7B3F978721CC}"
+
+          [Strings]
+          Provider="DSView CI"
+          Device="USBIP Probe WinUSB"
+          '@
+          $inf = $inf.Replace('DRIVER_DATE', (Get-Date -Format 'MM/dd/yyyy'))
+          $infPath = Join-Path $driverDir 'usbip-probe.inf'
+          Set-Content -LiteralPath $infPath -Value $inf -Encoding ascii
+          $kitBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $inf2cat = Get-ChildItem -Path $kitBin -Filter Inf2Cat.exe -Recurse | Sort-Object FullName -Descending | Select-Object -First 1
+          $signtool = Get-ChildItem -Path $kitBin -Filter signtool.exe -Recurse | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $inf2cat -or -not $signtool) { throw 'WDK signing tools not found' }
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=DSView USBIP Probe CI' -CertStoreLocation Cert:\LocalMachine\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(1)
+          $certPath = Join-Path $driverDir 'usbip-probe.cer'
+          Export-Certificate -Cert $cert -FilePath $certPath | Out-Null
+          Import-Certificate -FilePath $certPath -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Import-Certificate -FilePath $certPath -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          & $inf2cat.FullName "/driver:$driverDir" '/os:10_X64' '/uselocaltime'
+          if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed with $LASTEXITCODE" }
+          $catPath = Join-Path $driverDir 'usbip-probe.cat'
+          & $signtool.FullName sign /fd SHA256 /sm /sha1 $cert.Thumbprint $catPath
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed with $LASTEXITCODE" }
+          & $signtool.FullName verify /v /pa $catPath
+          if ($LASTEXITCODE -ne 0) { throw "catalog verification failed with $LASTEXITCODE" }
+          pnputil /add-driver $infPath /install
+          if ($LASTEXITCODE -ne 0) { throw "pnputil failed with $LASTEXITCODE" }
+          if ($env:USBIP_PORT) {
+            & $usbip detach -p $env:USBIP_PORT
+            Write-Host "fallback detach exit=$LASTEXITCODE"
+          }
+          $attach = & $usbip attach -r 127.0.0.1 -b 1-1 2>&1 | Out-String
+          Write-Host $attach
+          if ($LASTEXITCODE -ne 0) { throw "fallback attach failed with $LASTEXITCODE" }
+          if ($attach -notmatch 'port\s+(\d+)') { throw 'could not determine fallback attached port' }
+          "USBIP_PORT=$($Matches[1])" | Out-File -FilePath $env:GITHUB_ENV -Append
+          for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $service = Get-ProbeService
+            Write-Host "fallback WinUSB check $attempt service=$service"
+            if ($service -eq 'WinUSB') { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($service -ne 'WinUSB') { throw "signed INF fallback did not bind WinUSB; service=$service" }
+          Write-Host 'WinUSB binding path: signed-inf'
+          'WINUSB_PATH=signed-inf' | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Run libusb probe
         shell: msys2 {0}
         run: |
+          echo "WinUSB binding path: $WINUSB_PATH"
           for attempt in $(seq 1 30); do
             if ./libusb-probe.exe; then exit 0; fi
             sleep 1
@@ -118,8 +230,18 @@ jobs:
             $_ | Format-List Status, Class, FriendlyName, InstanceId, Problem, ConfigManagerErrorCode | Out-String | Write-Host
             Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_Service -ErrorAction SilentlyContinue | Format-Table -AutoSize KeyName, Data | Out-String | Write-Host
           }
+          Get-Content "$env:windir\inf\setupapi.dev.log" -Tail 200 -ErrorAction SilentlyContinue
           Get-Content usbip-server.log -ErrorAction SilentlyContinue
           Get-Content usbip-server-error.log -ErrorAction SilentlyContinue
+      - name: Upload server logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: usbip-server-windows
+          path: |
+            usbip-server.log
+            usbip-server-error.log
+          if-no-files-found: warn
       - name: Detach and stop server
         if: always()
         shell: pwsh
@@ -127,3 +249,4 @@ jobs:
           $usbip = "$env:ProgramFiles\USBip\usbip.exe"
           if ($env:USBIP_PORT) { & $usbip detach -p $env:USBIP_PORT }
           if ($env:SERVER_PID) { Stop-Process -Id $env:SERVER_PID -Force -ErrorAction SilentlyContinue }
+          exit 0
