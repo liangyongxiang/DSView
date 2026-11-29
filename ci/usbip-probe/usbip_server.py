@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
+import pathlib
 import socket
 import struct
+import tempfile
 import threading
 
 
@@ -213,6 +215,18 @@ def send_control(conn, seqnum, setup, length):
     return payload
 
 
+def attach_vhci(host, port, vhci_port, attach_path="/sys/devices/platform/vhci_hcd.0/attach"):
+    with socket.create_connection((host, port)) as conn:
+        conn.sendall(struct.pack("!HHI32s", VERSION, 0x8003, 0, fixed(BUS_ID, 32)))
+        reply = recv_exact(conn, 8 + 312)
+        version, command, status = struct.unpack("!HHI", reply[:8])
+        if version != VERSION or command != 0x0003 or status != 0:
+            raise RuntimeError(f"import failed: version={version:04x} command={command:04x} status={status}")
+        value = f"{vhci_port} {conn.fileno()} 65537 2"
+        pathlib.Path(attach_path).write_text(value, encoding="ascii")
+        print(f"attached via vhci sysfs: {value}", flush=True)
+
+
 def self_test():
     server = Server(port=0)
     server.start()
@@ -240,8 +254,13 @@ def self_test():
         conn.sendall(struct.pack("!IIIIII24s", 2, 7, 0x00010001, 0, 0, 6, bytes(24)))
         reply = recv_exact(conn, 48)
         assert struct.unpack("!IIIIIi", reply[:24]) == (4, 7, 0, 0, 0, 0)
+    with tempfile.TemporaryDirectory() as directory:
+        attach_path = pathlib.Path(directory) / "attach"
+        attach_vhci(server.host, server.port, 0, attach_path)
+        port, sockfd, devid, speed = map(int, attach_path.read_text(encoding="ascii").split())
+        assert port == 0 and sockfd >= 0 and devid == 65537 and speed == 2
     server.sock.close()
-    print("self-test passed: devlist, import, descriptors, bulk OUT/IN, unlink", flush=True)
+    print("self-test passed: devlist, import, descriptors, bulk OUT/IN, unlink, vhci attach", flush=True)
 
 
 def main():
@@ -249,9 +268,14 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3240)
+    parser.add_argument("--attach-vhci", action="store_true")
+    parser.add_argument("--vhci-port", type=int, default=0)
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        return
+    if args.attach_vhci:
+        attach_vhci(args.host, args.port, args.vhci_port)
         return
     server = Server(args.host, args.port)
     server.start()

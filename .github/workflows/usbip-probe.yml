@@ -23,31 +23,44 @@ jobs:
       - name: Install USB/IP client and libusb
         run: |
           sudo apt-get update
-          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" libusb-1.0-0-dev
-          command -v usbip
-          usbip --version
+          sudo apt-get install -y libusb-1.0-0-dev
+          if sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" && command -v usbip && usbip version; then
+            echo 'USBIP_ATTACH_PATH=usbip-client' >> "$GITHUB_ENV"
+          else
+            echo 'USB/IP client unavailable; using Python vhci sysfs fallback'
+            echo 'USBIP_ATTACH_PATH=python-vhci-sysfs' >> "$GITHUB_ENV"
+          fi
       - name: Start server and attach device
         run: |
           set -euxo pipefail
           python3 -u ci/usbip-probe/usbip_server.py > usbip-server.log 2>&1 &
           echo "SERVER_PID=$!" >> "$GITHUB_ENV"
           for attempt in $(seq 1 30); do
-            if usbip list -r 127.0.0.1; then
+            if grep -q '^listening ' usbip-server.log; then
               break
             fi
             sleep 1
           done
-          usbip list -r 127.0.0.1
-          sudo usbip attach -r 127.0.0.1 -b 1-1
-          sudo usbip port
+          grep '^listening ' usbip-server.log
+          if [[ "$USBIP_ATTACH_PATH" == usbip-client ]]; then
+            usbip list -r 127.0.0.1
+            sudo usbip attach -r 127.0.0.1 -b 1-1
+            sudo usbip port
+          else
+            sudo python3 ci/usbip-probe/usbip_server.py --attach-vhci
+            cat /sys/devices/platform/vhci_hcd.0/status
+          fi
+          echo "Linux attach path: $USBIP_ATTACH_PATH"
       - name: Build and run libusb probe
         run: |
+          echo "Linux attach path: $USBIP_ATTACH_PATH"
           cc -Wall -Wextra -Werror ci/usbip-probe/libusb_probe.c -lusb-1.0 -o libusb-probe
           sudo ./libusb-probe
       - name: Diagnostics
         if: always()
         run: |
-          sudo usbip port || true
+          if command -v usbip >/dev/null; then sudo usbip port || true; fi
+          cat /sys/devices/platform/vhci_hcd.0/status || true
           lsusb || true
           lsusb -v -d 1209:0001 || true
           sudo dmesg | tail -n 100 || true
@@ -62,7 +75,11 @@ jobs:
       - name: Detach and stop server
         if: always()
         run: |
-          sudo usbip detach -p 0 || true
+          if [[ "${USBIP_ATTACH_PATH:-}" == usbip-client ]] && command -v usbip >/dev/null; then
+            sudo usbip detach -p 0 || true
+          else
+            echo 0 | sudo tee /sys/devices/platform/vhci_hcd.0/detach || true
+          fi
           if [[ -n "${SERVER_PID:-}" ]]; then kill "$SERVER_PID" || true; fi
 
   windows:
@@ -76,6 +93,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          trap {
+            $_ | Format-List * -Force | Out-String | Write-Host
+            Write-Host $_.ScriptStackTrace
+            exit 1
+          }
           $installer = "USBip-$env:USBIP_VERSION-x64.exe"
           Invoke-WebRequest -Uri "https://github.com/vadimgrn/usbip-win2/releases/download/v.$env:USBIP_VERSION/$installer" -OutFile $installer
           $actual = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
@@ -96,6 +118,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          trap {
+            $_ | Format-List * -Force | Out-String | Write-Host
+            Write-Host $_.ScriptStackTrace
+            exit 1
+          }
           $server = Start-Process -FilePath python -ArgumentList '-u','ci/usbip-probe/usbip_server.py' -RedirectStandardOutput usbip-server.log -RedirectStandardError usbip-server-error.log -PassThru
           "SERVER_PID=$($server.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append
           $usbip = "$env:ProgramFiles\USBip\usbip.exe"
@@ -117,6 +144,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          trap {
+            $_ | Format-List * -Force | Out-String | Write-Host
+            Write-Host $_.ScriptStackTrace
+            exit 1
+          }
           $usbip = "$env:ProgramFiles\USBip\usbip.exe"
           function Get-ProbeService {
             $device = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^USB\\VID_1209&PID_0001' } | Select-Object -First 1
@@ -178,13 +210,24 @@ jobs:
           $kitBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
           $inf2cat = Get-ChildItem -Path $kitBin -Filter Inf2Cat.exe -Recurse | Sort-Object FullName -Descending | Select-Object -First 1
           $signtool = Get-ChildItem -Path $kitBin -Filter signtool.exe -Recurse | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $inf2cat -or -not $signtool) { throw 'WDK signing tools not found' }
+          if (-not $inf2cat) {
+            $wdkDir = Join-Path $env:RUNNER_TEMP 'wdk-nuget'
+            nuget install Microsoft.Windows.WDK.x64 -Version 10.0.28000.2526 -OutputDirectory $wdkDir -NonInteractive -DirectDownload -ExcludeVersion
+            if ($LASTEXITCODE -ne 0) { throw "WDK NuGet download failed with $LASTEXITCODE" }
+            $inf2cat = Get-ChildItem -Path $wdkDir -Filter Inf2Cat.exe -Recurse | Select-Object -First 1
+            if (-not $signtool) {
+              $signtool = Get-ChildItem -Path $wdkDir -Filter signtool.exe -Recurse | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+            }
+          }
+          if (-not $inf2cat -or -not $signtool) { throw 'WDK signing tools unavailable after NuGet fallback' }
+          Write-Host "Inf2Cat: $($inf2cat.FullName)"
+          Write-Host "SignTool: $($signtool.FullName)"
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=DSView USBIP Probe CI' -CertStoreLocation Cert:\LocalMachine\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(1)
           $certPath = Join-Path $driverDir 'usbip-probe.cer'
           Export-Certificate -Cert $cert -FilePath $certPath | Out-Null
           Import-Certificate -FilePath $certPath -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
           Import-Certificate -FilePath $certPath -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
-          & $inf2cat.FullName "/driver:$driverDir" '/os:10_X64' '/uselocaltime'
+          & $inf2cat.FullName "/driver:$driverDir" '/os:10_25H2_X64' '/uselocaltime'
           if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed with $LASTEXITCODE" }
           $catPath = Join-Path $driverDir 'usbip-probe.cat'
           & $signtool.FullName sign /fd SHA256 /sm /sha1 $cert.Thumbprint $catPath
@@ -227,10 +270,18 @@ jobs:
           $usbip = "$env:ProgramFiles\USBip\usbip.exe"
           & $usbip port
           Get-PnpDevice | Where-Object { $_.InstanceId -match 'VID_1209' } | ForEach-Object {
-            $_ | Format-List Status, Class, FriendlyName, InstanceId, Problem, ConfigManagerErrorCode | Out-String | Write-Host
-            Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_Service -ErrorAction SilentlyContinue | Format-Table -AutoSize KeyName, Data | Out-String | Write-Host
+            $instanceId = $_.InstanceId
+            $_ | Format-List * -Force | Out-String | Write-Host
+            Get-PnpDeviceProperty -InstanceId $instanceId -ErrorAction SilentlyContinue | Sort-Object KeyName | Format-Table -AutoSize KeyName, Type, Data | Out-String -Width 500 | Write-Host
+            Get-PnpDeviceProperty -InstanceId $instanceId -KeyName DEVPKEY_Device_HardwareIds, DEVPKEY_Device_CompatibleIds, DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_ProblemCode, DEVPKEY_Device_Service -ErrorAction SilentlyContinue | Format-List * -Force | Out-String -Width 500 | Write-Host
+            pnputil /enum-devices /instanceid "$instanceId" /drivers
+            $escaped = [regex]::Escape($instanceId)
+            $setupLog = Get-Content "$env:windir\inf\setupapi.dev.log" -Raw -ErrorAction SilentlyContinue
+            [regex]::Matches($setupLog, '(?ms)^>>>  \[.*?^<<<  Section end.*?$') | Where-Object { $_.Value -match $escaped } | ForEach-Object { Write-Host $_.Value }
           }
-          Get-Content "$env:windir\inf\setupapi.dev.log" -Tail 200 -ErrorAction SilentlyContinue
+          $winusbInf = "$env:windir\INF\winusb.inf"
+          Get-Item $winusbInf -ErrorAction SilentlyContinue | Format-List * -Force | Out-String | Write-Host
+          Select-String -Path $winusbInf -Pattern 'MS_COMP_WINUSB' -Context 3,3 -ErrorAction SilentlyContinue | Out-String -Width 500 | Write-Host
           Get-Content usbip-server.log -ErrorAction SilentlyContinue
           Get-Content usbip-server-error.log -ErrorAction SilentlyContinue
       - name: Upload server logs
