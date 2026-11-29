@@ -111,7 +111,9 @@ int main(int argc, char **argv) {
         result = LIBUSB_ERROR_NO_DEVICE;
         goto done;
     }
+#ifndef _WIN32
 opened:
+#endif
     result = libusb_claim_interface(handle, 0);
     print_result("libusb_claim_interface(0)", result);
     if (result < 0) {
