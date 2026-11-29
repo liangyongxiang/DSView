@@ -9,6 +9,7 @@ struct cli_option_state {
 	gboolean set;
 	gboolean json_events;
 	gboolean help;
+	gboolean version;
 	gchar *drv;
 	gchar *serial;
 	gchar *input_file;

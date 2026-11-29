@@ -59,6 +59,7 @@ void cli_command_option_state_clear(struct cli_option_state *state)
 	state->set = FALSE;
 	state->json_events = FALSE;
 	state->help = FALSE;
+	state->version = FALSE;
 }
 
 static int append_string_option(gchar ***items, const char *value)
@@ -133,13 +134,14 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 		{ "decode-start", required_argument, NULL, OPT_DECODE_START },
 		{ "decode-end", required_argument, NULL, OPT_DECODE_END },
 		{ "help", no_argument, NULL, 'h' },
+		{ "version", no_argument, NULL, 'V' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	opts->progname = (argc > 0 && argv && argv[0]) ? argv[0] : "dsview-cli";
 	optind = 1;
 
-	while ((opt = getopt_long(argc, argv, "d:i:c:P:C:o:O:h",
+	while ((opt = getopt_long(argc, argv, "d:i:c:P:C:o:O:hV",
 				  long_options, NULL)) != -1) {
 		switch (opt) {
 		case OPT_SCAN:
@@ -233,6 +235,9 @@ int cli_command_options_parse(struct cli_option_state *opts, int argc, char **ar
 		case 'h':
 			opts->help = TRUE;
 			break;
+		case 'V':
+			opts->version = TRUE;
+			break;
 		default:
 			return 1;
 		}
@@ -291,7 +296,8 @@ void cli_command_options_show_help(const struct cli_option_state *opts)
 		"  --trig-pos PCT          Pre-trigger percentage (default 50).\n"
 		"  --decode-start T        Decode window start time (e.g. 1.5s, 200ms).\n"
 		"  --decode-end T          Decode window end time (e.g. 1.5s, 200ms).\n"
-		"  -h, --help              Show this help message.\n",
+		"  -h, --help              Show this help message.\n"
+		"  -V, --version           Show version information.\n",
 		opts->progname, opts->progname, opts->progname,
 		opts->progname, opts->progname, opts->progname,
 		opts->progname, opts->progname);

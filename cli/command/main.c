@@ -5,6 +5,7 @@
 #endif
 
 #include "command_internal.h"
+#include "config.h"
 #include "json.h"
 #include "waveform_session.h"
 
@@ -64,6 +65,12 @@ int main(int argc, char **argv)
 
 	if (opts->help) {
 		cli_command_options_show_help(opts);
+		rc = 0;
+		goto done;
+	}
+
+	if (opts->version) {
+		printf("dsview-cli %s\n", DS_VERSION_STRING);
 		rc = 0;
 		goto done;
 	}
