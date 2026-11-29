@@ -82,13 +82,19 @@ def device_info():
     )
 
 
-def submit_reply(conn, seqnum, status=0, payload=b""):
+def submit_reply(conn, seqnum, status=0, payload=b"", actual_length=None):
+    if actual_length is None:
+        actual_length = len(payload)
     header = struct.pack(
         "!IIIIIiiiii8s",
-        3, seqnum, 0, 0, 0, status, len(payload), 0, 0, 0, bytes(8),
+        3, seqnum, 0, 0, 0, status, actual_length, 0, 0, 0, bytes(8),
     )
     conn.sendall(header + payload)
-    print(f"RET_SUBMIT seq={seqnum} status={status} length={len(payload)}", flush=True)
+    print(
+        f"RET_SUBMIT seq={seqnum} status={status} actual_length={actual_length} "
+        f"payload_length={len(payload)} number_of_packets=0",
+        flush=True,
+    )
 
 
 class Server:
@@ -176,7 +182,7 @@ class Server:
                 self.control(conn, seqnum, setup, outgoing)
             elif endpoint == 1 and direction == 0:
                 print(f"bulk OUT seq={seqnum} length={len(outgoing)}", flush=True)
-                submit_reply(conn, seqnum)
+                submit_reply(conn, seqnum, actual_length=len(outgoing))
             elif endpoint == 1 and direction == 1:
                 with self.lock:
                     payload = bytes((self.counter + i) & 0xff for i in range(length))
@@ -266,10 +272,11 @@ def self_test():
         assert device == DEVICE and config == CONFIG and bos == BOS and os_desc == MS_OS_20
         outgoing = bytes(range(64))
         conn.sendall(struct.pack("!IIIIIiiiii8s", 1, 5, 0x00010001, 0, 1, 0, len(outgoing), 0, -1, 0, bytes(8)) + outgoing)
-        assert struct.unpack("!ii", recv_exact(conn, 48)[20:28]) == (0, 0)
+        reply = recv_exact(conn, 48)
+        assert struct.unpack("!iiiii", reply[20:40]) == (0, len(outgoing), 0, 0, 0)
         conn.sendall(struct.pack("!IIIIIiiiii8s", 1, 6, 0x00010001, 1, 1, 0, 512, 0, -1, 0, bytes(8)))
         reply = recv_exact(conn, 48)
-        assert struct.unpack("!ii", reply[20:28]) == (0, 512)
+        assert struct.unpack("!iiiii", reply[20:40]) == (0, 512, 0, 0, 0)
         assert recv_exact(conn, 512) == bytes(i & 0xff for i in range(512))
         conn.sendall(struct.pack("!IIIIII24s", 2, 7, 0x00010001, 0, 0, 6, bytes(24)))
         reply = recv_exact(conn, 48)
