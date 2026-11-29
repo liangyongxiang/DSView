@@ -1,0 +1,92 @@
+name: Linux CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            cc: gcc
+            build_type: Release
+            c_flags: ""
+            linker_flags: ""
+            asan_options: ""
+            ubsan_options: ""
+          - name: clang-debug-asan
+            cc: clang
+            build_type: Debug
+            c_flags: "-fno-omit-frame-pointer -fsanitize=address,undefined"
+            linker_flags: "-fsanitize=address,undefined"
+            asan_options: "detect_leaks=0:halt_on_error=1"
+            ubsan_options: "print_stacktrace=1:halt_on_error=1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libglib2.0-dev \
+            libusb-1.0-0-dev \
+            zlib1g-dev \
+            python3 \
+            python3-dev
+
+      - name: Configure
+        run: |
+          cmake -S cli -B "build/linux-${{ matrix.name }}" -G Ninja \
+            -DCMAKE_C_COMPILER="${{ matrix.cc }}" \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
+            -DCMAKE_C_FLAGS="${{ matrix.c_flags }}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.linker_flags }}" \
+            -DPython3_EXECUTABLE="$(command -v python3)"
+
+      - name: Build
+        run: cmake --build "build/linux-${{ matrix.name }}" --parallel
+
+      - name: CTest
+        env:
+          ASAN_OPTIONS: ${{ matrix.asan_options }}
+          UBSAN_OPTIONS: ${{ matrix.ubsan_options }}
+        run: |
+          ctest --test-dir "build/linux-${{ matrix.name }}" \
+            --output-on-failure \
+            --output-log "build/linux-${{ matrix.name }}/ctest.log"
+
+      - name: Contract tests (virtual-demo)
+        env:
+          ASAN_OPTIONS: ${{ matrix.asan_options }}
+          UBSAN_OPTIONS: ${{ matrix.ubsan_options }}
+        run: |
+          python3 cli/tests/contract.py \
+            --skip-build \
+            --binary-path build.dir/dsview-cli \
+            --output-root "build/contract-linux-${{ matrix.name }}"
+
+      - name: Upload failure logs and JSONL artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.name }}-failure-logs
+          if-no-files-found: ignore
+          path: |
+            build/linux-${{ matrix.name }}/ctest.log
+            build/linux-${{ matrix.name }}/Testing/Temporary/
+            build/contract-linux-${{ matrix.name }}/

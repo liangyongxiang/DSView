@@ -57,7 +57,10 @@ class ContractHarness:
         self.script_dir = Path(__file__).resolve().parent
         self.cli_dir = self.script_dir.parent
         self.dsview_root = self.cli_dir.parent
-        self.repo_root = self.dsview_root.parent.parent
+        if (self.dsview_root / ".git").exists():
+            self.repo_root = self.dsview_root
+        else:
+            self.repo_root = self.dsview_root.parent.parent
 
         exe_name = "dsview-cli.exe" if os.name == "nt" else "dsview-cli"
         self.binary_path = Path(args.binary_path).resolve() if args.binary_path else (self.dsview_root / "build.dir" / exe_name).resolve()
@@ -483,6 +486,10 @@ class ContractHarness:
         assert_equal(0, events_case["exit_code"], "json-events capture should succeed")
         assert_file_exists(events_dsl)
         event_lines = [line for line in get_text(events_case["stdout_path"]).splitlines() if line.strip()]
+        (self.cases_dir / "capture_json_events.jsonl").write_text(
+            "\n".join(event_lines) + ("\n" if event_lines else ""),
+            encoding="utf-8",
+        )
         parsed_events = [json.loads(line) for line in event_lines]
         assert_equal(["armed", "sampling-started", "done"], [ev["event"] for ev in parsed_events], "json-events sequence mismatch")
         prev_mono = 0
@@ -553,6 +560,9 @@ class ContractHarness:
                 proc.wait(timeout=5)
         stdin_stdout_path.write_text("".join(ctrl_lines), encoding="utf-8")
         stdin_stderr_path.write_text(err_out or "", encoding="utf-8")
+        (self.cases_dir / "capture_stdin_status_and_stop.jsonl").write_text(
+            "".join(ctrl_lines), encoding="utf-8"
+        )
         assert_equal(0, proc.returncode, "stdin status+stop capture should exit 0")
         assert_file_exists(stdin_dsl)
         assert_equal(["armed", "sampling-started", "status", "done"], seen_events, "stdin status+stop event order mismatch")
