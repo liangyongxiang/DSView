@@ -1,0 +1,287 @@
+name: DSLogic USB/IP E2E
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/dslogic-emu
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and USB/IP dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libglib2.0-dev \
+            libusb-1.0-0-dev \
+            zlib1g-dev \
+            python3 \
+            python3-dev \
+            linux-tools-common \
+            "linux-tools-$(uname -r)"
+          sudo modprobe vhci_hcd
+          usbip version
+      - name: Build dsview-cli
+        run: |
+          cmake -S cli -B build/dslogic-emu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPython3_EXECUTABLE="$(command -v python3)"
+          cmake --build build/dslogic-emu --target dsview-cli --parallel
+      - name: Run DSLogic USB/IP end-to-end capture
+        run: |
+          set -euo pipefail
+          server_pid=
+          attached=0
+          cleanup() {
+            set +e
+            if [[ "$attached" == 1 ]]; then
+              sudo usbip detach -p 0
+            fi
+            if [[ -n "$server_pid" ]]; then
+              kill "$server_pid"
+              wait "$server_pid"
+            fi
+          }
+          trap cleanup EXIT
+          wait_server() {
+            local log=$1
+            for attempt in $(seq 1 30); do
+              if grep -q '^listening ' "$log"; then
+                return 0
+              fi
+              kill -0 "$server_pid"
+              sleep 1
+            done
+            return 1
+          }
+          attach_device() {
+            usbip list -r 127.0.0.1
+            sudo usbip attach -r 127.0.0.1 -b 1-1
+            attached=1
+            sudo usbip port
+            for attempt in $(seq 1 20); do
+              for device in /sys/bus/usb/devices/*; do
+                if [[ -f "$device/idVendor" ]] && [[ "$(<"$device/idVendor")" == 2a0e ]] && [[ "$(<"$device/idProduct")" == 0001 ]]; then
+                  bus_number=$(<"$device/busnum")
+                  device_number=$(<"$device/devnum")
+                  node=$(printf '/dev/bus/usb/%03d/%03d' "$bus_number" "$device_number")
+                  sudo chmod a+rw "$node"
+                  ls -l "$node"
+                  return 0
+                fi
+              done
+              sleep 1
+            done
+            return 1
+          }
+          detach_device() {
+            sudo usbip detach -p 0
+            attached=0
+          }
+          python3 -u ci/dslogic-emu/usbip_dslogic.py > dslogic-server-linux.log 2>&1 &
+          server_pid=$!
+          wait_server dslogic-server-linux.log
+          attach_device
+          ./build.dir/dsview-cli --scan -d DSLogic --json firmware-scan.json | tee firmware-scan.log
+          for attempt in $(seq 1 20); do
+            if grep -q 'firmware-loaded bytes=8120' dslogic-server-linux.log; then
+              break
+            fi
+            sleep 1
+          done
+          grep 'firmware-loaded bytes=8120' dslogic-server-linux.log
+          detach_device
+          attach_device
+          ./build.dir/dsview-cli --scan -d DSLogic --json loaded-scan.json | tee loaded-scan.log
+          grep 'DSLogic' loaded-scan.log
+          ./build.dir/dsview-cli \
+            -d DSLogic \
+            -c samplerate=1M \
+            --samples 4096 \
+            -C 0-15 \
+            -O srzip \
+            -o capture.sr \
+            --json capture.json | tee capture.log
+          python3 ci/dslogic-emu/verify_capture.py capture.sr | tee comparison.log
+          grep 'fpga-configured bytes=341160' dslogic-server-linux.log
+          grep 'fpga-armed bytes=' dslogic-server-linux.log
+          detach_device
+          kill "$server_pid"
+          wait "$server_pid" || true
+          server_pid=
+          python3 -u ci/dslogic-emu/usbip_dslogic.py \
+            --firmware-loaded \
+            --flip-bit 17:3 > dslogic-server-linux-negative.log 2>&1 &
+          server_pid=$!
+          wait_server dslogic-server-linux-negative.log
+          attach_device
+          ./build.dir/dsview-cli \
+            -d DSLogic \
+            -c samplerate=1M \
+            --samples 4096 \
+            -C 0-15 \
+            -O srzip \
+            -o capture-negative.sr \
+            --json capture-negative.json | tee capture-negative.log
+          if python3 ci/dslogic-emu/verify_capture.py capture-negative.sr | tee comparison-negative.log; then
+            echo 'negative control unexpectedly passed'
+            exit 1
+          fi
+          grep 'mismatch_bits=1 first=sample:17,channel:3' comparison-negative.log
+          echo 'negative control passed: injected bit mismatch was detected'
+      - name: Upload Linux diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dslogic-emu-linux
+          if-no-files-found: warn
+          path: |
+            dslogic-server-linux.log
+            dslogic-server-linux-negative.log
+            firmware-scan.log
+            loaded-scan.log
+            capture.log
+            capture.json
+            comparison.log
+            capture-negative.log
+            capture-negative.json
+            comparison-negative.log
+            capture.sr
+            capture-negative.sr
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      USBIP_VERSION: 0.9.8.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install usbip-win2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = "USBip-$env:USBIP_VERSION-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/vadimgrn/usbip-win2/releases/download/v.$env:USBIP_VERSION/$installer" -OutFile $installer
+          $actual = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          if ($actual -ne '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a') { throw "checksum mismatch: $actual" }
+          $setup = Start-Process -FilePath ".\$installer" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/COMPONENTS=main,client' -Wait -PassThru
+          if ($setup.ExitCode -notin @(0, 3010)) { throw "usbip-win2 setup returned $($setup.ExitCode)" }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-cc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-python
+      - name: Build dsview-cli
+        shell: msys2 {0}
+        run: |
+          cmake -S cli -B build/dslogic-emu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPython3_EXECUTABLE="$MINGW_PREFIX/bin/python.exe"
+          cmake --build build/dslogic-emu --target dsview-cli --parallel
+      - name: Run DSLogic USB/IP end-to-end capture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+          $usbip = "$env:ProgramFiles\USBip\usbip.exe"
+          $instanceId = 'USB\VID_2A0E&PID_0001\DSLOGICCI'
+          $server = $null
+          $usbipPort = $null
+          function Attach-DsLogic {
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+              $listing = & $usbip list -r 127.0.0.1 2>&1 | Out-String
+              if ($LASTEXITCODE -eq 0 -and $listing -match '1-1') { break }
+              if ($server.HasExited) { throw "USB/IP server exited with $($server.ExitCode)" }
+              Start-Sleep -Seconds 1
+            }
+            Write-Host $listing
+            if ($listing -notmatch '1-1') { throw 'USB/IP device did not become available' }
+            $attach = & $usbip attach -r 127.0.0.1 -b 1-1 2>&1 | Out-String
+            Write-Host $attach
+            if ($LASTEXITCODE -ne 0) { throw "usbip attach failed with $LASTEXITCODE" }
+            if ($attach -notmatch 'port\s+(\d+)') { throw 'could not determine attached port' }
+            return [int]$Matches[1]
+          }
+          function Wait-WinUsb {
+            for ($attempt = 1; $attempt -le 30; $attempt++) {
+              $device = Get-PnpDevice -InstanceId $instanceId -PresentOnly -ErrorAction SilentlyContinue
+              if ($device) {
+                $service = (Get-PnpDeviceProperty -InstanceId $instanceId -KeyName DEVPKEY_Device_Service -ErrorAction SilentlyContinue).Data
+                $problem = (Get-PnpDeviceProperty -InstanceId $instanceId -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue).Data
+                Write-Host "PnP attempt=$attempt status=$($device.Status) service=$service problem=$problem"
+                if ($device.Status -eq 'OK' -and $service -eq 'WinUSB' -and $problem -eq 0) { return }
+              }
+              if ($server.HasExited) { throw "USB/IP server exited with $($server.ExitCode)" }
+              Start-Sleep -Seconds 1
+            }
+            throw 'DSLogic emulator did not bind to WinUSB'
+          }
+          function Invoke-Cli([string[]]$Arguments, [string]$LogPath) {
+            & .\build.dir\dsview-cli.exe @Arguments 2>&1 | Tee-Object -FilePath $LogPath | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "dsview-cli failed with $LASTEXITCODE; log=$LogPath" }
+          }
+          try {
+            $server = Start-Process -FilePath python -ArgumentList '-u','ci/dslogic-emu/usbip_dslogic.py' -RedirectStandardOutput dslogic-server-windows.log -RedirectStandardError dslogic-server-windows-error.log -PassThru
+            $usbipPort = Attach-DsLogic
+            Wait-WinUsb
+            Invoke-Cli -Arguments @('--scan','-d','DSLogic','--json','firmware-scan.json') -LogPath 'firmware-scan.log'
+            for ($attempt = 1; $attempt -le 20; $attempt++) {
+              if (Select-String -Path dslogic-server-windows.log -Pattern 'firmware-loaded bytes=8120' -Quiet) { break }
+              Start-Sleep -Seconds 1
+            }
+            if (-not (Select-String -Path dslogic-server-windows.log -Pattern 'firmware-loaded bytes=8120' -Quiet)) { throw 'firmware upload was not observed' }
+            & $usbip detach -p $usbipPort
+            if ($LASTEXITCODE -ne 0) { throw "usbip detach failed with $LASTEXITCODE" }
+            $usbipPort = Attach-DsLogic
+            Wait-WinUsb
+            Invoke-Cli -Arguments @('--scan','-d','DSLogic','--json','loaded-scan.json') -LogPath 'loaded-scan.log'
+            if (-not (Select-String -Path loaded-scan.log -Pattern 'DSLogic' -Quiet)) { throw 'loaded DSLogic was not enumerated' }
+            Invoke-Cli -Arguments @('-d','DSLogic','-c','samplerate=1M','--samples','4096','-C','0-15','-O','srzip','-o','capture.sr','--json','capture.json') -LogPath 'capture.log'
+            & python ci/dslogic-emu/verify_capture.py capture.sr 2>&1 | Tee-Object -FilePath comparison.log | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "capture comparison failed with $LASTEXITCODE" }
+            if (-not (Select-String -Path dslogic-server-windows.log -Pattern 'fpga-configured bytes=341160' -Quiet)) { throw 'FPGA configuration was not observed' }
+            if (-not (Select-String -Path dslogic-server-windows.log -Pattern 'fpga-armed bytes=' -Quiet)) { throw 'FPGA arm was not observed' }
+          } finally {
+            if ($null -ne $usbipPort) {
+              & $usbip detach -p $usbipPort
+              Write-Host "final detach exit=$LASTEXITCODE"
+            }
+            if ($server -and -not $server.HasExited) {
+              Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            }
+            $global:LASTEXITCODE = 0
+          }
+      - name: Upload Windows diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dslogic-emu-windows
+          if-no-files-found: warn
+          path: |
+            dslogic-server-windows.log
+            dslogic-server-windows-error.log
+            firmware-scan.log
+            loaded-scan.log
+            capture.log
+            capture.json
+            comparison.log
+            capture.sr
