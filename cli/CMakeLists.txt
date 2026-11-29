@@ -229,6 +229,12 @@ add_executable(dsview-cli-capture-events-test
     support/json.c
 )
 
+add_executable(dsview-cli-collect-lifecycle-test
+    tests/collect_lifecycle_test.c
+    ${_cli_lib_sources}
+    ${_cli_common_sources}
+)
+
 target_include_directories(dsview-cli PRIVATE
     "${DSVIEW_ROOT_DIR}"
     "${DSVIEW_ROOT_DIR}/DSView"
@@ -350,6 +356,18 @@ target_include_directories(dsview-cli-capture-events-test PRIVATE
     ${GLIB_INCLUDE_DIRS}
 )
 
+target_include_directories(dsview-cli-collect-lifecycle-test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${DSVIEW_ROOT_DIR}"
+    "${DSVIEW_ROOT_DIR}/DSView"
+    "${DSVIEW_ROOT_DIR}/libsigrok4DSL"
+    "${DSVIEW_ROOT_DIR}/common"
+    ${GLIB_INCLUDE_DIRS}
+    ${LIBUSB_1_INCLUDE_DIRS}
+    ${ZLIB_INCLUDE_DIRS}
+    ${ZLIB_INCLUDE_DIR}
+)
+
 target_compile_definitions(dsview-cli PRIVATE
     HAVE_LIBUSB_1_0=1
     HAVE_DSL_DEVICE=1
@@ -360,8 +378,15 @@ target_compile_definitions(dsview-cli-command-shape-test PRIVATE
     HAVE_DSL_DEVICE=1
 )
 
+target_compile_definitions(dsview-cli-collect-lifecycle-test PRIVATE
+    HAVE_LIBUSB_1_0=1
+    HAVE_DSL_DEVICE=1
+    HAVE_LA_DEMO=1
+)
+
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
     target_compile_definitions(dsview-cli PRIVATE _DEFAULT_SOURCE)
+    target_compile_definitions(dsview-cli-collect-lifecycle-test PRIVATE _DEFAULT_SOURCE)
 endif()
 
 set_target_properties(dsview-cli PROPERTIES
@@ -448,6 +473,13 @@ set_target_properties(dsview-cli-capture-events-test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${DSVIEW_ROOT_DIR}/build.dir"
 )
 
+set_target_properties(dsview-cli-collect-lifecycle-test PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED YES
+    C_EXTENSIONS NO
+    RUNTIME_OUTPUT_DIRECTORY "${DSVIEW_ROOT_DIR}/build.dir"
+)
+
 if(NOT MSVC)
     target_compile_options(dsview-cli PRIVATE
         -Wno-unused-result
@@ -521,6 +553,12 @@ if(NOT MSVC)
         -Wno-unused-function
         -Wno-implicit-function-declaration
     )
+    target_compile_options(dsview-cli-collect-lifecycle-test PRIVATE
+        -Wno-unused-result
+        -Wno-unused-variable
+        -Wno-unused-function
+        -Wno-implicit-function-declaration
+    )
 endif()
 
 set(DSVIEW_CLI_LINK_LIBS
@@ -558,6 +596,7 @@ target_link_libraries(dsview-cli-channel-selection-state-test ${DSVIEW_CLI_LINK_
 target_link_libraries(dsview-cli-device-config-test ${DSVIEW_CLI_LINK_LIBS})
 target_link_libraries(dsview-cli-device-selected-test ${DSVIEW_CLI_LINK_LIBS})
 target_link_libraries(dsview-cli-capture-events-test ${DSVIEW_CLI_LINK_LIBS})
+target_link_libraries(dsview-cli-collect-lifecycle-test ${DSVIEW_CLI_LINK_LIBS})
 
 if(WIN32 AND STATIC_PKGDEPS_LIBS)
     set_target_properties(dsview-cli PROPERTIES LINK_FLAGS "-static -static-libgcc")
@@ -571,6 +610,7 @@ if(WIN32 AND STATIC_PKGDEPS_LIBS)
     set_target_properties(dsview-cli-device-config-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
     set_target_properties(dsview-cli-device-selected-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
     set_target_properties(dsview-cli-capture-events-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
+    set_target_properties(dsview-cli-collect-lifecycle-test PROPERTIES LINK_FLAGS "-static -static-libgcc")
 endif()
 
 add_test(NAME dsview-cli-command-shape-test
@@ -595,6 +635,8 @@ add_test(NAME dsview-cli-device-selected-test
     COMMAND dsview-cli-device-selected-test)
 add_test(NAME dsview-cli-capture-events-test
     COMMAND dsview-cli-capture-events-test)
+add_test(NAME dsview-cli-collect-lifecycle-test
+    COMMAND dsview-cli-collect-lifecycle-test)
 
 install(TARGETS dsview-cli DESTINATION ${CMAKE_INSTALL_BINDIR})
 

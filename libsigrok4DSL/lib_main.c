@@ -60,7 +60,11 @@ struct sr_lib_context
 	struct libusb_device *detach_device_handle;
 	struct sr_dev_inst *actived_device_instance;
 	GThread *hotplug_thread;
-	GThread *collect_thread;
+	GThread *collect_join_handle;
+	gboolean collect_running;
+	gboolean collect_joining;
+	gboolean collect_stop_requested;
+	int active_event_callbacks;
 	ds_datafeed_callback_t data_forward_callback;
 	int callback_thread_count;
 	int is_delay_destory_actived_device;
@@ -85,6 +89,9 @@ static void process_detach_event();
 static struct libusb_device* get_new_attached_usb_device();
 static struct libusb_device* get_new_detached_usb_device();
 
+static GMutex collect_lifecycle_mutex;
+static GCond collect_lifecycle_cond;
+
 static struct sr_lib_context lib_ctx = {
 	.event_callback = NULL,
 	.sr_ctx = NULL,
@@ -99,7 +106,11 @@ static struct sr_lib_context lib_ctx = {
 	.detach_device_handle = NULL,
 	.actived_device_instance = NULL,
 	.data_forward_callback = NULL,
-	.collect_thread = NULL,
+	.collect_join_handle = NULL,
+	.collect_running = FALSE,
+	.collect_joining = FALSE,
+	.collect_stop_requested = FALSE,
+	.active_event_callbacks = 0,
 	.callback_thread_count = 0,
 	.is_delay_destory_actived_device = 0,
 	.is_stop_by_detached = 0,
@@ -270,7 +281,9 @@ SR_API void ds_set_user_data_dir(const char *dir)
  */
 SR_API void ds_set_event_callback(dslib_event_callback_t cb)
 {
+	g_mutex_lock(&collect_lifecycle_mutex);
 	lib_ctx.event_callback = cb;
+	g_mutex_unlock(&collect_lifecycle_mutex);
 }
 
 /**
@@ -792,6 +805,8 @@ SR_API int ds_start_collect()
 		sr_err("Error,it's collecting!");
 		return SR_ERR_CALL_STATUS;
 	}
+	(void)ds_wait_collect(-1);
+
 	if (di == NULL)
 	{
 		sr_err("Please set a current device first.");
@@ -827,7 +842,17 @@ SR_API int ds_start_collect()
 	}
 
 
-	lib_ctx.collect_thread = g_thread_new("collect_proc", collect_run_proc, (gpointer)0);
+	g_mutex_lock(&collect_lifecycle_mutex);
+	lib_ctx.collect_running = TRUE;
+	lib_ctx.collect_stop_requested = FALSE;
+	lib_ctx.collect_join_handle = g_thread_new("collect_proc", collect_run_proc, (gpointer)0);
+	if (lib_ctx.collect_join_handle == NULL) {
+		lib_ctx.collect_running = FALSE;
+		g_cond_broadcast(&collect_lifecycle_cond);
+		g_mutex_unlock(&collect_lifecycle_mutex);
+		return SR_ERR;
+	}
+	g_mutex_unlock(&collect_lifecycle_mutex);
 
 	return SR_OK;
 }
@@ -879,42 +904,106 @@ static gpointer collect_run_proc(gpointer data)
 
 END:
 	sr_info("Collect thread end.");
-	lib_ctx.collect_thread = NULL;
 
 	if (bError)
 		send_event(DS_EV_COLLECT_TASK_END_BY_ERROR);
 	else if (lib_ctx.is_stop_by_detached)
-        post_event_async(DS_EV_COLLECT_TASK_END_BY_DETACHED);
+		post_event_async(DS_EV_COLLECT_TASK_END_BY_DETACHED);
 	else
 		send_event(DS_EV_COLLECT_TASK_END); // Normal end.
 
 	lib_ctx.is_stop_by_detached = 0;
 
+	g_mutex_lock(&collect_lifecycle_mutex);
+	lib_ctx.collect_running = FALSE;
+	g_cond_broadcast(&collect_lifecycle_cond);
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
 	return NULL;
+}
+
+SR_API int ds_request_stop_collect()
+{
+	gboolean running;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	running = lib_ctx.collect_running;
+	if (running)
+		lib_ctx.collect_stop_requested = TRUE;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
+	if (!running)
+		return SR_ERR_CALL_STATUS;
+
+	sr_session_stop();
+	return SR_OK;
+}
+
+SR_API int ds_wait_collect(int64_t timeout_ms)
+{
+	GThread *join_handle = NULL;
+	gint64 end_time = 0;
+
+	if (timeout_ms > 0)
+		end_time = g_get_monotonic_time() + timeout_ms * G_TIME_SPAN_MILLISECOND;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	while (lib_ctx.collect_running ||
+	       lib_ctx.active_event_callbacks > 0 ||
+	       lib_ctx.collect_joining) {
+		if (timeout_ms < 0) {
+			g_cond_wait(&collect_lifecycle_cond, &collect_lifecycle_mutex);
+		} else if (timeout_ms == 0 ||
+			   !g_cond_wait_until(&collect_lifecycle_cond,
+					      &collect_lifecycle_mutex,
+					      end_time)) {
+			g_mutex_unlock(&collect_lifecycle_mutex);
+			return SR_ERR_TIMEOUT;
+		}
+	}
+
+	join_handle = lib_ctx.collect_join_handle;
+	if (join_handle != NULL) {
+		lib_ctx.collect_join_handle = NULL;
+		lib_ctx.collect_joining = TRUE;
+	}
+	lib_ctx.collect_stop_requested = FALSE;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
+	if (join_handle != NULL) {
+		g_thread_join(join_handle);
+		g_mutex_lock(&collect_lifecycle_mutex);
+		lib_ctx.collect_joining = FALSE;
+		g_cond_broadcast(&collect_lifecycle_cond);
+		g_mutex_unlock(&collect_lifecycle_mutex);
+	}
+
+	return SR_OK;
 }
 
 /**
  * Stop collect data, but not close the device.
  */
 SR_API int ds_stop_collect()
-{ 
+{
+	gboolean had_task;
+
 	sr_info("Stop collect.");
 
-	if (!ds_is_collecting())
+	g_mutex_lock(&collect_lifecycle_mutex);
+	had_task = lib_ctx.collect_running ||
+		   lib_ctx.collect_join_handle != NULL ||
+		   lib_ctx.collect_joining;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
+	if (!had_task)
 	{
 		sr_err("It's not collecting now.");
 		return SR_ERR_CALL_STATUS;
 	}
 
-	// Stop current session.
-	sr_session_stop();
-
-	// Wait the collect thread ends.
-	if (lib_ctx.collect_thread != NULL)
-		g_thread_join(lib_ctx.collect_thread);
-	lib_ctx.collect_thread = NULL;
-
-	return SR_OK;
+	(void)ds_request_stop_collect();
+	return ds_wait_collect(-1);
 }
 
 /**
@@ -922,11 +1011,12 @@ SR_API int ds_stop_collect()
  */
 SR_API int ds_is_collecting()
 {
-	if (lib_ctx.collect_thread != NULL)
-	{
-		return 1;
-	}
-	return 0;
+	int running;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	running = lib_ctx.collect_running ? 1 : 0;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+	return running;
 }
 
 SR_API int ds_release_actived_device()
@@ -935,9 +1025,7 @@ SR_API int ds_release_actived_device()
 		return SR_ERR_CALL_STATUS;
 	}
 
-	if (ds_is_collecting()){
-		ds_stop_collect();
-	}
+	(void)ds_stop_collect();
 
 	if (lib_ctx.actived_device_instance->dev_type == DEV_TYPE_USB)
 	{
@@ -1651,10 +1739,20 @@ static int open_device_instance(struct sr_dev_inst *dev)
 
 static gpointer post_event_proc(gpointer event)
 {
-	if (lib_ctx.event_callback != NULL)
-	{
-		lib_ctx.event_callback((int)((unsigned long)event));
-	}
+	dslib_event_callback_t cb;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	cb = lib_ctx.event_callback;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
+	if (cb != NULL)
+		cb((int)((intptr_t)event));
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	lib_ctx.active_event_callbacks--;
+	if (lib_ctx.active_event_callbacks == 0)
+		g_cond_broadcast(&collect_lifecycle_cond);
+	g_mutex_unlock(&collect_lifecycle_mutex);
 
 	pthread_mutex_lock(&lib_ctx.mutext);
 	lib_ctx.callback_thread_count--;
@@ -1665,18 +1763,50 @@ static gpointer post_event_proc(gpointer event)
 
 static void post_event_async(int event)
 {
+	GThread *thr;
+
 	pthread_mutex_lock(&lib_ctx.mutext);
 	lib_ctx.callback_thread_count++;
 	pthread_mutex_unlock(&lib_ctx.mutext);
 
-	g_thread_new("callback_thread", post_event_proc, (gpointer)((unsigned long)event));
+	g_mutex_lock(&collect_lifecycle_mutex);
+	lib_ctx.active_event_callbacks++;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
+	thr = g_thread_new("callback_thread", post_event_proc,
+			   (gpointer)((intptr_t)event));
+	if (thr != NULL) {
+		g_thread_unref(thr);
+	} else {
+		g_mutex_lock(&collect_lifecycle_mutex);
+		lib_ctx.active_event_callbacks--;
+		if (lib_ctx.active_event_callbacks == 0)
+			g_cond_broadcast(&collect_lifecycle_cond);
+		g_mutex_unlock(&collect_lifecycle_mutex);
+
+		pthread_mutex_lock(&lib_ctx.mutext);
+		lib_ctx.callback_thread_count--;
+		pthread_mutex_unlock(&lib_ctx.mutext);
+	}
 }
 
 static void send_event(int event)
 {
-	if (lib_ctx.event_callback != NULL)
-	{
-		lib_ctx.event_callback(event);
+	dslib_event_callback_t cb;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	cb = lib_ctx.event_callback;
+	if (cb != NULL)
+		lib_ctx.active_event_callbacks++;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
+	if (cb != NULL) {
+		cb(event);
+		g_mutex_lock(&collect_lifecycle_mutex);
+		lib_ctx.active_event_callbacks--;
+		if (lib_ctx.active_event_callbacks == 0)
+			g_cond_broadcast(&collect_lifecycle_cond);
+		g_mutex_unlock(&collect_lifecycle_mutex);
 	}
 }
 

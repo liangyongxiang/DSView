@@ -1141,12 +1141,12 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 			     struct cli_waveform_session_result *result,
 			     const char **error_text_out)
 {
-	struct capture_runtime_state runtime_storage;
-	struct capture_runtime_state *runtime = &runtime_storage;
+	struct capture_runtime_state *runtime = NULL;
 	struct cli_waveform_archive_request archive_request;
 	struct cli_waveform_archive *archive = NULL;
 	const char *error_text = NULL;
 	int stop_collect_called = 0;
+	int collect_joined = 0;
 	int stream_bound = 0;
 	int collect_started = 0;
 	int mutex_locked = 0;
@@ -1180,6 +1180,11 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 		goto done;
 	}
 
+	runtime = g_malloc0(sizeof(*runtime));
+	if (!runtime) {
+		error_text = "failed to allocate capture runtime state";
+		goto done;
+	}
 	capture_state_init(runtime);
 	runtime_inited = 1;
 	runtime->source_kind = request->source_kind;
@@ -1243,7 +1248,9 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	mutex_locked = 0;
 
 	if (!stop_collect_called)
-		ds_stop_collect();
+		(void)ds_request_stop_collect();
+	if (ds_wait_collect(-1) == SR_OK)
+		collect_joined = 1;
 	collect_started = 0;
 
 	if (result) {
@@ -1339,15 +1346,22 @@ done:
 	}
 	if (stdin_watcher_started)
 		stop_stdin_stop_watcher();
-	if (collect_started && !stop_collect_called)
-		ds_stop_collect();
+	if (collect_started && !collect_joined) {
+		if (!stop_collect_called)
+			(void)ds_request_stop_collect();
+		if (ds_wait_collect(-1) == SR_OK)
+			collect_joined = 1;
+	}
 	if (stream_bound) {
 		cli_waveform_session_set_stream_mode(CLI_STREAM_CAPTURE);
 		cli_waveform_session_unbind_decode_runtime();
 	}
-	cli_waveform_archive_destroy(archive);
-	if (runtime_inited)
-		capture_state_destroy(runtime);
+	if (!collect_started || collect_joined) {
+		cli_waveform_archive_destroy(archive);
+		if (runtime_inited)
+			capture_state_destroy(runtime);
+		g_free(runtime);
+	}
 	if (error_text_out)
 		*error_text_out = error_text;
 	return rc;

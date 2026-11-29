@@ -82,6 +82,7 @@ enum {
 	SR_ERR_DEVICE_FIRMWARE_VERSION_LOW = 12, /**< The firmware version is too low.*/
 	SR_ERR_DEVICE_USB_IO_ERROR = 13, /**< The usb io error.*/
 	SR_ERR_DEVICE_NO_DRIVER = 14, /**< The device have no driver.*/
+	SR_ERR_TIMEOUT = 15, /**< Operation timed out.*/
 
 	/*
 	 * Note: When adding entries here, don't forget to also update the
@@ -1482,6 +1483,10 @@ SR_API int ds_start_collect();
  * Stop collect data, but not close the device.
  */
 SR_API int ds_stop_collect();
+
+SR_API int ds_request_stop_collect();
+
+SR_API int ds_wait_collect(int64_t timeout_ms);
 
 /**
  * Check if the device is collecting.
