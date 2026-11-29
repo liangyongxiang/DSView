@@ -936,6 +936,28 @@ SR_API int ds_request_stop_collect()
 		return SR_ERR_CALL_STATUS;
 
 	sr_session_stop();
+	if (lib_ctx.sr_ctx && lib_ctx.sr_ctx->libusb_ctx)
+		libusb_interrupt_event_handler(lib_ctx.sr_ctx->libusb_ctx);
+	return SR_OK;
+}
+
+SR_API int ds_force_stop_collect()
+{
+	gboolean running;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	running = lib_ctx.collect_running;
+	if (running)
+		lib_ctx.collect_stop_requested = TRUE;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+
+	if (!running)
+		return SR_ERR_CALL_STATUS;
+
+	sr_session_force_stop();
+	(void)current_device_acquisition_force_stop();
+	if (lib_ctx.sr_ctx && lib_ctx.sr_ctx->libusb_ctx)
+		libusb_interrupt_event_handler(lib_ctx.sr_ctx->libusb_ctx);
 	return SR_OK;
 }
 
@@ -1320,6 +1342,20 @@ SR_PRIV int current_device_acquisition_stop()
 	if (di != NULL && di->driver && di->driver->dev_acquisition_stop)
 	{
 		return di->driver->dev_acquisition_stop(di, (void *)di);
+	}
+	return SR_ERR;
+}
+
+SR_PRIV int current_device_acquisition_force_stop()
+{
+	struct sr_dev_inst *di;
+	di = lib_ctx.actived_device_instance;
+	if (di != NULL && di->driver)
+	{
+		if (di->driver->dev_acquisition_force_stop)
+			return di->driver->dev_acquisition_force_stop(di, (void *)di);
+		if (di->driver->dev_acquisition_stop)
+			return di->driver->dev_acquisition_stop(di, (void *)di);
 	}
 	return SR_ERR;
 }

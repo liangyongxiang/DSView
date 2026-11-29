@@ -85,6 +85,7 @@ SR_PRIV struct sr_session *sr_session_new(void)
 	session->source_timeout = -1;
     session->running = FALSE;
 	session->abort_session = FALSE;
+	session->force_stop = FALSE;
     g_mutex_init(&session->stop_mutex);
 
 	return session;
@@ -145,17 +146,30 @@ static int sr_session_iteration(gboolean block)
 {
 	unsigned int i;
 	int ret;
+	gboolean force_now = FALSE;
 
 	if (session == NULL){
 		sr_err("sr_session_iteration(), session is null.");
 		return SR_ERR_CALL_STATUS;
 	}
 
+	g_mutex_lock(&session->stop_mutex);
+	if (session->abort_session) {
+		sr_info("Collection task aborted.");
+		current_device_acquisition_stop();
+		session->abort_session = FALSE;
+	}
+	force_now = session->force_stop;
+	g_mutex_unlock(&session->stop_mutex);
+
+	if (force_now)
+		block = FALSE;
+
 	ret = g_poll(session->pollfds, session->num_sources,
 			block ? session->source_timeout : 0);
 	for (i = 0; i < session->num_sources; i++) {
 		if (session->pollfds[i].revents > 0 || (ret == 0
-			&& session->source_timeout == session->sources[i].timeout)) {
+			&& (force_now || session->source_timeout == session->sources[i].timeout))) {
 			/*
 			 * Invoke the source's callback on an event,
 			 * or if the poll timed out and this source
@@ -192,6 +206,8 @@ static int sr_session_iteration(gboolean block)
  */
 SR_PRIV int sr_session_run(void)
 {
+	gint64 force_stop_start_us = 0;
+
 	if (session == NULL) {
 		sr_err("%s: session was NULL; a session must be "
 		       "created first, before running it.", __func__);
@@ -210,7 +226,11 @@ SR_PRIV int sr_session_run(void)
 	if (session->num_sources == 1 && session->pollfds[0].fd == -1) {
 		/* Dummy source, freewheel over it. */
         while (session->num_sources) {
-            if (session->abort_session) {
+            gboolean stop_now;
+            g_mutex_lock(&session->stop_mutex);
+            stop_now = session->abort_session || session->force_stop;
+            g_mutex_unlock(&session->stop_mutex);
+            if (stop_now) {
                 session->sources[0].cb(-1, -1, session->sources[0].cb_data);
                 break;
             } else {
@@ -220,13 +240,29 @@ SR_PRIV int sr_session_run(void)
 	} else {
 		/* Real sources, use g_poll() main loop. */
         while (session->num_sources){
+			gboolean force_now;
 			sr_session_iteration(TRUE);
+			g_mutex_lock(&session->stop_mutex);
+			force_now = session->force_stop;
+			g_mutex_unlock(&session->stop_mutex);
+			if (force_now && session->num_sources) {
+				gint64 now_us = g_get_monotonic_time();
+				if (force_stop_start_us == 0)
+					force_stop_start_us = now_us;
+				else if (now_us - force_stop_start_us >= 500 * G_TIME_SPAN_MILLISECOND)
+					break;
+				g_usleep(5000);
+			}
 		}            
 	}
 
     g_mutex_lock(&session->stop_mutex);
-    current_device_acquisition_stop();
+    if (session->force_stop)
+        current_device_acquisition_force_stop();
+    else
+        current_device_acquisition_stop();
     session->abort_session = FALSE;
+    session->force_stop = FALSE;
     session->running = FALSE;
     g_mutex_unlock(&session->stop_mutex);
 	return SR_OK;
@@ -255,6 +291,23 @@ SR_PRIV int sr_session_stop(void)
     g_mutex_lock(&session->stop_mutex);
     if (session->running)
         session->abort_session = TRUE;  
+    g_mutex_unlock(&session->stop_mutex);
+
+	return SR_OK;
+}
+
+SR_PRIV int sr_session_force_stop(void)
+{
+	if (!session) {
+		sr_err("%s: session was NULL", __func__);
+		return SR_ERR_BUG;
+	}
+
+    g_mutex_lock(&session->stop_mutex);
+    if (session->running) {
+        session->abort_session = TRUE;
+        session->force_stop = TRUE;
+    }
     g_mutex_unlock(&session->stop_mutex);
 
 	return SR_OK;

@@ -1486,6 +1486,8 @@ SR_API int ds_stop_collect();
 
 SR_API int ds_request_stop_collect();
 
+SR_API int ds_force_stop_collect();
+
 SR_API int ds_wait_collect(int64_t timeout_ms);
 
 /**

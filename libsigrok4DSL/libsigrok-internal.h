@@ -133,6 +133,8 @@ struct sr_dev_driver {
 			void *cb_data);
     int (*dev_acquisition_stop) (const struct sr_dev_inst *sdi,
 			void *cb_data);
+    int (*dev_acquisition_force_stop) (const struct sr_dev_inst *sdi,
+			void *cb_data);
 
 	/* Dynamic */
 	void *priv;
@@ -203,6 +205,7 @@ struct sr_session
 	 */
     GMutex stop_mutex;
 	gboolean abort_session;
+	gboolean force_stop;
 };
 
 struct sr_usb_dev_inst {
@@ -394,7 +397,8 @@ SR_PRIV int sr_driver_init(struct sr_context *ctx,
 
 /*----- Session ------*/ 
 SR_PRIV int sr_session_run(void);
-SR_PRIV int sr_session_stop(void); 
+SR_PRIV int sr_session_stop(void);
+SR_PRIV int sr_session_force_stop(void); 
 SR_PRIV struct sr_session *sr_session_new(void);
 SR_PRIV int sr_session_destroy(void);
 
@@ -419,6 +423,7 @@ SR_PRIV int ds_data_forward(const struct sr_dev_inst *sdi,
 						const struct sr_datafeed_packet *packet);
 
 SR_PRIV int current_device_acquisition_stop();
+SR_PRIV int current_device_acquisition_force_stop();
 
 SR_PRIV int lib_extern_init(struct sr_context *ctx);
 

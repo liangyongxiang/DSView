@@ -147,6 +147,8 @@ int cli_decode_runtime_run_offline(struct decode_runtime *runtime,
 	wait_for_offline_decode(runtime);
 	(void)ds_request_stop_collect();
 	if (ds_wait_collect(10000) != SR_OK) {
+		(void)ds_force_stop_collect();
+		(void)ds_wait_collect(2000);
 		runtime->error = 1;
 		if (!runtime->error_text)
 			cli_decode_runtime_set_error(runtime, "offline decode stop timed out");

@@ -208,6 +208,7 @@ static void test_error_exit_quiescence(struct sr_dev_inst *sdi)
 }
 
 static volatile int g_release_hung_start = 0;
+static volatile int g_force_stop_invoked = 0;
 
 static int hung_acq_start(struct sr_dev_inst *sdi, void *cb_data)
 {
@@ -216,6 +217,15 @@ static int hung_acq_start(struct sr_dev_inst *sdi, void *cb_data)
 	while (!g_atomic_int_get(&g_release_hung_start))
 		g_usleep(10000);
 	return SR_ERR;
+}
+
+static int hung_acq_force_stop(const struct sr_dev_inst *sdi, void *cb_data)
+{
+	(void)sdi;
+	(void)cb_data;
+	g_atomic_int_set(&g_force_stop_invoked, 1);
+	g_atomic_int_set(&g_release_hung_start, 1);
+	return SR_OK;
 }
 
 static void test_wait_timeout_interruptible(struct sr_dev_inst *sdi)
@@ -227,11 +237,15 @@ static void test_wait_timeout_interruptible(struct sr_dev_inst *sdi)
 	int wait_rc;
 
 	g_atomic_int_set(&g_release_hung_start, 0);
+	g_atomic_int_set(&g_force_stop_invoked, 0);
 	hung_driver.dev_acquisition_start = hung_acq_start;
+	hung_driver.dev_acquisition_force_stop = hung_acq_force_stop;
 	sdi->driver = &hung_driver;
 
 	reset_test_state(0);
 	expect_true("wait_timeout", ds_start_collect() == SR_OK, "ds_start_collect failed");
+	expect_true("wait_timeout", ds_request_stop_collect() == SR_OK,
+		    "ds_request_stop_collect failed");
 
 	t0 = g_get_monotonic_time();
 	wait_rc = ds_wait_collect(120);
@@ -241,9 +255,12 @@ static void test_wait_timeout_interruptible(struct sr_dev_inst *sdi)
 	expect_true("wait_timeout", elapsed_ms >= 80 && elapsed_ms < 2000,
 		    "ds_wait_collect timeout duration out of range");
 
-	g_atomic_int_set(&g_release_hung_start, 1);
+	expect_true("wait_timeout", ds_force_stop_collect() == SR_OK,
+		    "ds_force_stop_collect should succeed");
+	expect_true("wait_timeout", g_atomic_int_get(&g_force_stop_invoked) == 1,
+		    "force stop hook should be invoked");
 	expect_true("wait_timeout", ds_wait_collect(5000) == SR_OK,
-		    "subsequent ds_wait_collect must succeed once unblocked");
+		    "subsequent ds_wait_collect must succeed once force stopped");
 	sdi->driver = orig_driver;
 }
 

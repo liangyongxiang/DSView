@@ -67,7 +67,9 @@ struct capture_callback_bridge {
 };
 
 enum {
-	PARALLEL_EMIT_BATCH_GROUPS = 1024
+	PARALLEL_EMIT_BATCH_GROUPS = 1024,
+	CLI_STOP_COLLECT_TIMEOUT_MS = 10000,
+	CLI_HARD_CANCEL_WAIT_MS = 2000
 };
 
 static pthread_mutex_t capture_bridge_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -97,6 +99,8 @@ const char *cli_waveform_session_stop_reason_name(
 		return "duration_reached";
 	case CLI_STOP_REASON_DEVICE_LIMIT:
 		return "device_limit";
+	case CLI_STOP_REASON_STOP_TIMEOUT:
+		return "stop_timeout";
 	case CLI_STOP_REASON_ERROR:
 		return "error";
 	case CLI_STOP_REASON_NONE:
@@ -1039,74 +1043,48 @@ static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 				     enum cli_stream_mode stream_mode,
 				     uint64_t samplerate,
 				     uint64_t limit_samples,
-				     uint64_t time_msec,
-				     int *stop_collect_called)
+				     uint64_t time_msec)
 {
-	struct timespec guard_deadline;
-	struct timespec wall_deadline;
-	struct timespec stop_deadline;
+	int64_t guard_deadline_us;
+	int64_t wall_deadline_us = 0;
 	int use_wall_deadline =
 	    source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE &&
 	    time_msec > 0;
 	int wall_deadline_armed = 0;
-	int stop_requested = 0;
 	uint64_t guard_timeout_msec;
 
 	guard_timeout_msec = cli_waveform_session_guard_timeout_msec(
 		source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE,
 		time_msec, samplerate, limit_samples);
-	clock_gettime(CLOCK_REALTIME, &guard_deadline);
-	timespec_add_msec(&guard_deadline, guard_timeout_msec);
+	guard_deadline_us = g_get_monotonic_time() +
+		(int64_t)guard_timeout_msec * 1000LL;
 
 	while (!runtime->done) {
-		struct timespec now;
-		struct timespec wait_deadline;
-		struct timespec poll_deadline;
+		int64_t now_us = g_get_monotonic_time();
+		int64_t wait_until_us;
+		int64_t wait_ms;
+		struct timespec cond_deadline;
 		int wait_rc;
-
-		clock_gettime(CLOCK_REALTIME, &now);
 
 		if (use_wall_deadline && !wall_deadline_armed &&
 		    runtime->sampling_started) {
-			wall_deadline = now;
-			timespec_add_msec(&wall_deadline, time_msec);
+			wall_deadline_us = now_us + (int64_t)time_msec * 1000LL;
 			wall_deadline_armed = 1;
 		}
 
-		if (!stop_requested &&
-		    source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE &&
+		if (source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE &&
 		    cli_command_user_stop_requested()) {
 			runtime->state = CLI_CAPTURE_STATE_STOPPING;
-			pthread_mutex_unlock(&runtime->mutex);
-			ds_stop_collect();
-			pthread_mutex_lock(&runtime->mutex);
-			if (stop_collect_called)
-				*stop_collect_called = 1;
-			stop_requested = 1;
-			clock_gettime(CLOCK_REALTIME, &stop_deadline);
-			timespec_add_msec(&stop_deadline, 10000);
-			continue;
-		}
-
-		if (use_wall_deadline && wall_deadline_armed && !stop_requested &&
-		    timespec_cmp(&now, &wall_deadline) >= 0) {
-			runtime->state = CLI_CAPTURE_STATE_STOPPING;
-			pthread_mutex_unlock(&runtime->mutex);
-			ds_stop_collect();
-			pthread_mutex_lock(&runtime->mutex);
-			if (stop_collect_called)
-				*stop_collect_called = 1;
-			stop_requested = 1;
-			clock_gettime(CLOCK_REALTIME, &stop_deadline);
-			timespec_add_msec(&stop_deadline, 10000);
-			continue;
-		}
-
-		if (stop_requested && timespec_cmp(&now, &stop_deadline) >= 0) {
-			runtime->error = 1;
 			break;
 		}
-		if (timespec_cmp(&now, &guard_deadline) >= 0) {
+
+		if (use_wall_deadline && wall_deadline_armed &&
+		    now_us >= wall_deadline_us) {
+			runtime->state = CLI_CAPTURE_STATE_STOPPING;
+			break;
+		}
+
+		if (now_us >= guard_deadline_us) {
 			runtime->error = 1;
 			if (stream_mode == CLI_STREAM_DECODE)
 				fprintf(stderr,
@@ -1114,23 +1092,24 @@ static int wait_for_waveform_session(struct capture_runtime_state *runtime,
 			break;
 		}
 
-		wait_deadline = guard_deadline;
-		if (use_wall_deadline && wall_deadline_armed && !stop_requested &&
-		    timespec_cmp(&wall_deadline, &wait_deadline) < 0)
-			wait_deadline = wall_deadline;
-		if (stop_requested &&
-		    timespec_cmp(&stop_deadline, &wait_deadline) < 0)
-			wait_deadline = stop_deadline;
+		wait_until_us = guard_deadline_us;
+		if (use_wall_deadline && wall_deadline_armed &&
+		    wall_deadline_us < wait_until_us)
+			wait_until_us = wall_deadline_us;
 		if (source_kind == CLI_WAVEFORM_SOURCE_LIVE_CAPTURE) {
-			poll_deadline = now;
-			timespec_add_msec(&poll_deadline, 20);
-			if (timespec_cmp(&poll_deadline, &wait_deadline) < 0)
-				wait_deadline = poll_deadline;
+			int64_t poll_until_us = now_us + 20000LL;
+			if (poll_until_us < wait_until_us)
+				wait_until_us = poll_until_us;
 		}
 
+		wait_ms = (wait_until_us - now_us + 999LL) / 1000LL;
+		if (wait_ms < 1)
+			wait_ms = 1;
+		clock_gettime(CLOCK_REALTIME, &cond_deadline);
+		timespec_add_msec(&cond_deadline, (uint64_t)wait_ms);
 		wait_rc = pthread_cond_timedwait(&runtime->cond,
 					       &runtime->mutex,
-					       &wait_deadline);
+					       &cond_deadline);
 		(void)wait_rc;
 	}
 
@@ -1145,7 +1124,7 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	struct cli_waveform_archive_request archive_request;
 	struct cli_waveform_archive *archive = NULL;
 	const char *error_text = NULL;
-	int stop_collect_called = 0;
+	int stop_timed_out = 0;
 	int collect_joined = 0;
 	int stream_bound = 0;
 	int collect_started = 0;
@@ -1241,16 +1220,23 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 
 	wait_for_waveform_session(runtime, request->source_kind,
 				  request->stream_mode, request->samplerate,
-				  request->limit_samples, request->time_msec,
-				  &stop_collect_called);
+				  request->limit_samples, request->time_msec);
 	runtime->state = CLI_CAPTURE_STATE_STOPPING;
 	pthread_mutex_unlock(&runtime->mutex);
 	mutex_locked = 0;
 
-	if (!stop_collect_called)
-		(void)ds_request_stop_collect();
-	if (ds_wait_collect(-1) == SR_OK)
+	(void)ds_request_stop_collect();
+	if (ds_wait_collect(CLI_STOP_COLLECT_TIMEOUT_MS) == SR_OK) {
 		collect_joined = 1;
+	} else {
+		stop_timed_out = 1;
+		pthread_mutex_lock(&runtime->mutex);
+		runtime->error = 1;
+		pthread_mutex_unlock(&runtime->mutex);
+		(void)ds_force_stop_collect();
+		if (ds_wait_collect(CLI_HARD_CANCEL_WAIT_MS) == SR_OK)
+			collect_joined = 1;
+	}
 	collect_started = 0;
 
 	if (result) {
@@ -1265,18 +1251,25 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	}
 
 	if (runtime->error) {
-		if (result && result->sample_count > 0 && !runtime->archive_write_error) {
+		if (collect_joined && result && result->sample_count > 0 &&
+		    !runtime->archive_write_error) {
 			const char *fin_err = NULL;
 
 			if (cli_waveform_archive_finalize(archive, &fin_err) == 0)
 				result->file_written = TRUE;
 		}
 		if (result)
-			result->stop_reason = CLI_STOP_REASON_ERROR;
+			result->stop_reason = stop_timed_out ?
+				CLI_STOP_REASON_STOP_TIMEOUT :
+				CLI_STOP_REASON_ERROR;
 		if (!error_text) {
-			error_text = request->stream_mode == CLI_STREAM_DECODE ?
-			    "live protocol decode timed out waiting for stream end" :
-			    "waveform session error or timeout";
+			if (stop_timed_out) {
+				error_text = "capture stop timed out";
+			} else {
+				error_text = request->stream_mode == CLI_STREAM_DECODE ?
+				    "live protocol decode timed out waiting for stream end" :
+				    "waveform session error or timeout";
+			}
 		}
 		goto done;
 	}
@@ -1347,10 +1340,14 @@ done:
 	if (stdin_watcher_started)
 		stop_stdin_stop_watcher();
 	if (collect_started && !collect_joined) {
-		if (!stop_collect_called)
-			(void)ds_request_stop_collect();
-		if (ds_wait_collect(-1) == SR_OK)
+		(void)ds_request_stop_collect();
+		if (ds_wait_collect(CLI_STOP_COLLECT_TIMEOUT_MS) == SR_OK) {
 			collect_joined = 1;
+		} else {
+			(void)ds_force_stop_collect();
+			if (ds_wait_collect(CLI_HARD_CANCEL_WAIT_MS) == SR_OK)
+				collect_joined = 1;
+		}
 	}
 	if (stream_bound) {
 		cli_waveform_session_set_stream_mode(CLI_STREAM_CAPTURE);
