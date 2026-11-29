@@ -2141,6 +2141,21 @@ SR_PRIV int dsl_dev_close(struct sr_dev_inst *sdi)
     return SR_OK;
 }
 
+static unsigned int get_total_buffer_time(const struct DSL_context *devc);
+
+SR_PRIV int dsl_dev_acquisition_force_stop(const struct sr_dev_inst *sdi, void *cb_data)
+{
+    struct DSL_context *devc;
+
+    (void)cb_data;
+    if (!sdi || !sdi->priv)
+        return SR_ERR_ARG;
+
+    devc = sdi->priv;
+    g_atomic_int_set(&devc->force_stop_requested, 1);
+    return SR_OK;
+}
+
 SR_PRIV int dsl_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_data)
 {
     (void)cb_data;
@@ -2153,12 +2168,31 @@ SR_PRIV int dsl_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_dat
     devc = sdi->priv;
     usb = sdi->conn;
 
-    if (!devc->abort) {
+    if (devc->stop_state == DSL_STOP_NONE &&
+        devc->status != DSL_FINISH &&
+        devc->status != DSL_ERROR &&
+        devc->status != DSL_ABORT) {
         devc->abort = TRUE;
-        dsl_wr_reg(sdi, CTR0_ADDR, bmFORCE_RDY);
-        sr_info("Send command:\"bmFORCE_RDY\"");
+        devc->drain_start_us = g_get_monotonic_time();
+        if (devc->status == DSL_DATA &&
+            !g_atomic_int_get(&devc->force_stop_requested)) {
+            int64_t total_ms = (int64_t)get_total_buffer_time(devc);
+            int64_t drain_ms = total_ms * 4 > 250 ? total_ms * 4 : 250;
+
+            devc->stop_state = DSL_STOP_DRAINING;
+            devc->drain_timeout_us = drain_ms * 1000LL;
+            sr_info("%s: entering drain state (budget %lld ms)",
+                    __func__, (long long)drain_ms);
+        } else {
+            devc->stop_state = DSL_STOP_HARD_CANCEL;
+            devc->status = DSL_STOP;
+            dsl_cancel_transfers(devc);
+            sr_info("%s: cancelling transfers before data phase", __func__);
+        }
     }
-    else if (devc->status == DSL_FINISH || devc->status == DSL_ERROR || devc->status == DSL_ABORT) {
+    else if (devc->status == DSL_FINISH || devc->status == DSL_ERROR ||
+             devc->status == DSL_ABORT ||
+             (devc->status == DSL_STOP && devc->submitted_transfers == 0)) {
         /* Stop GPIF acquisition */
         wr_cmd.header.dest = DSL_CTL_STOP;
         wr_cmd.header.size = 0;
@@ -2458,12 +2492,16 @@ static void receive_transfer(struct libusb_transfer *transfer)
     uint8_t *cur_buf = transfer->buffer;
     struct DSL_context *devc = transfer->user_data;
     struct sr_dev_inst *sdi = devc->cb_data;
+    gboolean can_forward = FALSE;
 
     if (devc->status == DSL_START)
         devc->status = DSL_DATA;
 
-    if (devc->abort)
+    if (g_atomic_int_get(&devc->force_stop_requested)) {
+        devc->stop_state = DSL_STOP_HARD_CANCEL;
+        devc->abort = TRUE;
         devc->status = DSL_STOP;
+    }
 
     sr_detail("%llu: receive_transfer(): status %d; timeout %d; received %d bytes.",
         (u64_t)g_get_monotonic_time(), transfer->status, transfer->timeout, transfer->actual_length);
@@ -2473,7 +2511,7 @@ static void receive_transfer(struct libusb_transfer *transfer)
     case LIBUSB_TRANSFER_TIMED_OUT: /* We may have received some data though. */
         break;
     case LIBUSB_TRANSFER_CANCELLED:
-        devc->status = devc->abort ? DSL_STOP : DSL_ERROR;
+        devc->status = (devc->stop_state != DSL_STOP_NONE || devc->abort) ? DSL_STOP : DSL_ERROR;
         break;
     default:
         devc->status = DSL_ERROR;
@@ -2482,8 +2520,15 @@ static void receive_transfer(struct libusb_transfer *transfer)
 
     packet.status = SR_PKT_OK;
 
-    if (devc->status == DSL_DATA &&
-        transfer->actual_length != 0) {
+    can_forward = transfer->actual_length != 0 &&
+                  !devc->force_rdy_sent &&
+                  devc->stop_state != DSL_STOP_HARD_CANCEL &&
+                  (transfer->status == LIBUSB_TRANSFER_COMPLETED ||
+                   transfer->status == LIBUSB_TRANSFER_TIMED_OUT) &&
+                  (devc->status == DSL_DATA ||
+                   (devc->stop_state == DSL_STOP_DRAINING && devc->status != DSL_ERROR));
+
+    if (can_forward) {
         /* Send the incoming transfer to the session bus. */
         // check packet type
         if (sdi->mode == LOGIC) {
@@ -2550,8 +2595,11 @@ static void receive_transfer(struct libusb_transfer *transfer)
             }
 
             /* send data to session bus */
-            if (packet.status == SR_PKT_OK)
-                ds_data_forward(sdi, &packet);
+            if (packet.status == SR_PKT_OK &&
+                ds_data_forward(sdi, &packet) != SR_OK &&
+                sdi->mode == LOGIC) {
+                ds_collect_stats_add_dropped(logic.length);
+            }
         }
 
         devc->num_samples += cur_sample_count;
@@ -2561,6 +2609,10 @@ static void receive_transfer(struct libusb_transfer *transfer)
             !devc->is_loop &&
             devc->num_bytes >= devc->actual_bytes) {
             devc->status = DSL_STOP;
+        } else if (devc->stop_state == DSL_STOP_DRAINING &&
+                   transfer->actual_length < transfer->length) {
+            devc->status = DSL_STOP;
+            devc->stop_state = DSL_STOP_HARD_CANCEL;
         } else if ((sdi->mode == DSO && devc->instant) &&
                    devc->limit_samples &&
                    devc->num_samples >= devc->actual_samples) {
@@ -2575,7 +2627,7 @@ static void receive_transfer(struct libusb_transfer *transfer)
         }
     }
 
-    if (devc->status == DSL_DATA)
+    if (devc->status == DSL_DATA && devc->stop_state == DSL_STOP_NONE)
         resubmit_transfer(transfer);
     else
         free_transfer(transfer, 0);
@@ -2595,6 +2647,12 @@ static void receive_header(struct libusb_transfer *transfer)
     devc = transfer->user_data;
     sdi = devc->cb_data;
     trigger_pos = (struct ds_trigger_pos *)transfer->buffer;
+
+    if (devc->stop_state != DSL_STOP_NONE || devc->abort) {
+        devc->status = DSL_STOP;
+        free_transfer(transfer, 1);
+        return;
+    }
 
     if (devc->status != DSL_ABORT)
         devc->status = DSL_ERROR;

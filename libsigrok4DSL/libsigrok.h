@@ -1474,6 +1474,13 @@ SR_API int ds_get_actived_device_info(struct ds_device_full_info *fill_info);
  */
 SR_API int ds_get_actived_device_mode();
 
+struct ds_collect_stats
+{
+	uint64_t device_rx_bytes;
+	uint64_t device_forwarded_bytes;
+	uint64_t device_dropped_bytes;
+};
+
 /**
  * Start collect data
  */
@@ -1489,6 +1496,8 @@ SR_API int ds_request_stop_collect();
 SR_API int ds_force_stop_collect();
 
 SR_API int ds_wait_collect(int64_t timeout_ms);
+
+SR_API int ds_get_collect_stats(struct ds_collect_stats *stats);
 
 /**
  * Check if the device is collecting.

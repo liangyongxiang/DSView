@@ -421,6 +421,7 @@ SR_PRIV void ds_set_last_error(int error);
  */
 SR_PRIV int ds_data_forward(const struct sr_dev_inst *sdi,
 						const struct sr_datafeed_packet *packet);
+SR_PRIV void ds_collect_stats_add_dropped(uint64_t dropped_bytes);
 
 SR_PRIV int current_device_acquisition_stop();
 SR_PRIV int current_device_acquisition_force_stop();

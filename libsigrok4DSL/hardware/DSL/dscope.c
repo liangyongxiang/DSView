@@ -1963,6 +1963,21 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
         devc->empty_poll_count = 0;
     }
 
+    if (g_atomic_int_get(&devc->force_stop_requested) &&
+        devc->stop_state != DSL_STOP_HARD_CANCEL) {
+        devc->stop_state = DSL_STOP_HARD_CANCEL;
+        devc->abort = TRUE;
+        devc->status = DSL_STOP;
+    }
+
+    if ((devc->stop_state == DSL_STOP_HARD_CANCEL || devc->status == DSL_STOP) &&
+        devc->submitted_transfers > 0 && devc->status != DSL_FINISH) {
+        dsl_cancel_transfers(devc);
+        tv.tv_sec = 0;
+        tv.tv_usec = 10000;
+        libusb_handle_events_timeout_completed(drvc->sr_ctx->libusb_ctx, &tv, &completed);
+    }
+
     if (devc->status == DSL_FINISH) {
         remove_sources(devc);
     }
@@ -2003,6 +2018,11 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     devc->submitted_transfers = 0;
     devc->actual_samples = (devc->limit_samples + SAMPLES_ALIGN) & ~SAMPLES_ALIGN;
 	devc->abort = FALSE;
+    devc->stop_state = DSL_STOP_NONE;
+    g_atomic_int_set(&devc->force_stop_requested, 0);
+    devc->force_rdy_sent = FALSE;
+    devc->drain_start_us = 0;
+    devc->drain_timeout_us = 0;
     devc->mstatus_valid = FALSE;
     devc->mstatus.captured_cnt0 = 0;
     devc->mstatus.captured_cnt1 = 0;
@@ -2145,6 +2165,11 @@ static int dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_data)
     return ret;
 }
 
+static int dev_acquisition_force_stop(const struct sr_dev_inst *sdi, void *cb_data)
+{
+    return dsl_dev_acquisition_force_stop(sdi, cb_data);
+}
+
 static int dev_status_get(const struct sr_dev_inst *sdi, struct sr_status *status, gboolean prg)
 {
     int ret = dsl_dev_status_get(sdi, status, prg);
@@ -2181,5 +2206,6 @@ SR_PRIV struct sr_dev_driver DSCope_driver_info = {
     .dev_status_get = dev_status_get,
 	.dev_acquisition_start = dev_acquisition_start,
 	.dev_acquisition_stop = dev_acquisition_stop,
+	.dev_acquisition_force_stop = dev_acquisition_force_stop,
 	.priv = NULL,
 };

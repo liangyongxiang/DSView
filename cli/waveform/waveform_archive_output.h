@@ -25,6 +25,8 @@ int cli_waveform_archive_write_logic(struct cli_waveform_archive *archive,
 				     uint16_t unitsize);
 int cli_waveform_archive_finalize(struct cli_waveform_archive *archive,
 				  const char **error_text_out);
+uint64_t cli_waveform_archive_written_bytes(
+	const struct cli_waveform_archive *archive);
 void cli_waveform_archive_destroy(struct cli_waveform_archive *archive);
 
 void cli_waveform_archive_write_metadata(

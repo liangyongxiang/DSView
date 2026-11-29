@@ -484,6 +484,12 @@ int cli_waveform_archive_finalize(struct cli_waveform_archive *archive,
 	return archive->ops->finalize(archive, error_text_out);
 }
 
+uint64_t cli_waveform_archive_written_bytes(
+	const struct cli_waveform_archive *archive)
+{
+	return archive ? archive->sample_bytes : 0ULL;
+}
+
 void cli_waveform_archive_destroy(struct cli_waveform_archive *archive)
 {
 	if (!archive)

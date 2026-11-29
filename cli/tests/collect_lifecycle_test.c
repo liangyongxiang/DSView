@@ -132,6 +132,17 @@ static void test_natural_end_quiescence(void)
 
 	expect_true("natural_end", ds_is_collecting() == 0,
 		    "ds_is_collecting should be 0 after wait");
+	{
+		struct ds_collect_stats stats;
+		memset(&stats, 0, sizeof(stats));
+		expect_true("natural_end", ds_get_collect_stats(&stats) == SR_OK,
+			    "ds_get_collect_stats failed");
+		expect_true("natural_end",
+			    stats.device_rx_bytes > 0 &&
+			    stats.device_rx_bytes == stats.device_forwarded_bytes &&
+			    stats.device_dropped_bytes == 0,
+			    "collect byte stats mismatch on natural end");
+	}
 }
 
 static void test_user_stop_quiescence(void)

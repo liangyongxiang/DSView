@@ -42,6 +42,9 @@ struct capture_runtime_state {
 	uint64_t samplerate;
 	const char *output_file;
 	uint64_t sample_bytes;
+	uint64_t received_cross_bytes;
+	uint64_t received_split_bytes;
+	int capped_by_limit;
 	int unitsize;
 	uint64_t limit_samples;
 	int hw_nch;
@@ -500,6 +503,9 @@ static void capture_state_reset_runtime(struct capture_runtime_state *state)
 	state->samplerate = 0;
 	state->output_file = NULL;
 	state->sample_bytes = 0;
+	state->received_cross_bytes = 0;
+	state->received_split_bytes = 0;
+	state->capped_by_limit = 0;
 	state->unitsize = 2;
 	state->limit_samples = 0;
 	state->hw_nch = 0;
@@ -652,14 +658,19 @@ static int emit_logic_payload(struct capture_runtime_state *runtime,
 		max_bytes = runtime->limit_samples * (uint64_t)unitsize;
 		if (runtime->sample_bytes >= max_bytes) {
 			pthread_mutex_lock(&runtime->mutex);
+			runtime->capped_by_limit = 1;
 			runtime->done = 1;
 			pthread_cond_signal(&runtime->cond);
 			pthread_mutex_unlock(&runtime->mutex);
 			return SR_OK;
 		}
 		remaining_bytes = max_bytes - runtime->sample_bytes;
-		if (emit_len > remaining_bytes)
+		if (emit_len > remaining_bytes) {
 			emit_len = remaining_bytes;
+			pthread_mutex_lock(&runtime->mutex);
+			runtime->capped_by_limit = 1;
+			pthread_mutex_unlock(&runtime->mutex);
+		}
 	}
 
 	ret = cli_waveform_archive_write_logic(archive, data, emit_len, unitsize);
@@ -669,6 +680,7 @@ static int emit_logic_payload(struct capture_runtime_state *runtime,
 		if (runtime->limit_samples > 0 &&
 		    runtime->sample_bytes >=
 			runtime->limit_samples * (uint64_t)unitsize) {
+			runtime->capped_by_limit = 1;
 			runtime->done = 1;
 			runtime->state = CLI_CAPTURE_STATE_STOPPING;
 			pthread_cond_signal(&runtime->cond);
@@ -921,21 +933,29 @@ static void capture_datafeed_callback(const struct sr_dev_inst *sdi,
 		if (logic && logic->data && logic->length > 0) {
 			if (logic->format == LA_CROSS_DATA &&
 			    runtime->hw_nch > 0) {
+				pthread_mutex_lock(&runtime->mutex);
+				runtime->received_cross_bytes += logic->length;
+				pthread_mutex_unlock(&runtime->mutex);
 				cross_to_parallel(runtime, archive,
 				    (const uint8_t *)logic->data,
 				    (size_t)logic->length,
 				    runtime->hw_nch,
 				    runtime->unitsize);
-			} else if (emit_logic_payload(runtime, archive,
-						      (const uint8_t *)logic->data,
-						      logic->length,
-						      logic->unitsize) != SR_OK) {
+			} else {
 				pthread_mutex_lock(&runtime->mutex);
-				runtime->done = 1;
-				runtime->error = 1;
-				runtime->archive_write_error = 1;
-				pthread_cond_signal(&runtime->cond);
+				runtime->received_split_bytes += logic->length;
 				pthread_mutex_unlock(&runtime->mutex);
+				if (emit_logic_payload(runtime, archive,
+						       (const uint8_t *)logic->data,
+						       logic->length,
+						       logic->unitsize) != SR_OK) {
+					pthread_mutex_lock(&runtime->mutex);
+					runtime->done = 1;
+					runtime->error = 1;
+					runtime->archive_write_error = 1;
+					pthread_cond_signal(&runtime->cond);
+					pthread_mutex_unlock(&runtime->mutex);
+				}
 			}
 		}
 	}
@@ -1294,6 +1314,52 @@ int cli_waveform_session_run(const struct cli_waveform_session_request *request,
 	cli_waveform_session_set_stream_mode(CLI_STREAM_CAPTURE);
 	cli_waveform_session_unbind_decode_runtime();
 	stream_bound = 0;
+
+	{
+		struct ds_collect_stats stats;
+		uint64_t written_bytes = cli_waveform_archive_written_bytes(archive);
+		uint64_t rx_total = runtime->received_cross_bytes +
+				    runtime->received_split_bytes;
+		uint64_t expected_out = runtime->received_split_bytes;
+
+		memset(&stats, 0, sizeof(stats));
+		(void)ds_get_collect_stats(&stats);
+
+		if (runtime->hw_nch > 0 && runtime->received_cross_bytes > 0) {
+			uint64_t grp_in = (uint64_t)runtime->hw_nch * 8ULL;
+			expected_out += (runtime->received_cross_bytes / grp_in) *
+					64ULL * (uint64_t)runtime->unitsize;
+		}
+		if (runtime->capped_by_limit && runtime->limit_samples > 0) {
+			uint64_t limit_bytes = runtime->limit_samples *
+					       (uint64_t)runtime->unitsize;
+			if (expected_out > limit_bytes)
+				expected_out = limit_bytes;
+		}
+
+		if (stats.device_dropped_bytes != 0 ||
+		    stats.device_rx_bytes != stats.device_forwarded_bytes ||
+		    (request->stream_mode == CLI_STREAM_CAPTURE &&
+		     !runtime->overflow &&
+		     (rx_total != stats.device_forwarded_bytes ||
+		      written_bytes != runtime->sample_bytes ||
+		      expected_out != runtime->sample_bytes))) {
+			static char mismatch_buf[256];
+			snprintf(mismatch_buf, sizeof(mismatch_buf),
+				 "capture byte count mismatch: device_rx=%llu forwarded=%llu dropped=%llu callback_rx=%llu expected_out=%llu submitted=%llu written=%llu",
+				 (unsigned long long)stats.device_rx_bytes,
+				 (unsigned long long)stats.device_forwarded_bytes,
+				 (unsigned long long)stats.device_dropped_bytes,
+				 (unsigned long long)rx_total,
+				 (unsigned long long)expected_out,
+				 (unsigned long long)runtime->sample_bytes,
+				 (unsigned long long)written_bytes);
+			if (result)
+				result->stop_reason = CLI_STOP_REASON_ERROR;
+			error_text = mismatch_buf;
+			goto done;
+		}
+	}
 
 	{
 		uint64_t expected = request->stream_mode == CLI_STREAM_CAPTURE ?

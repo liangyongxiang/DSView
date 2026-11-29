@@ -65,6 +65,7 @@ struct sr_lib_context
 	gboolean collect_joining;
 	gboolean collect_stop_requested;
 	int active_event_callbacks;
+	struct ds_collect_stats collect_stats;
 	ds_datafeed_callback_t data_forward_callback;
 	int callback_thread_count;
 	int is_delay_destory_actived_device;
@@ -843,6 +844,7 @@ SR_API int ds_start_collect()
 
 
 	g_mutex_lock(&collect_lifecycle_mutex);
+	memset(&lib_ctx.collect_stats, 0, sizeof(lib_ctx.collect_stats));
 	lib_ctx.collect_running = TRUE;
 	lib_ctx.collect_stop_requested = FALSE;
 	lib_ctx.collect_join_handle = g_thread_new("collect_proc", collect_run_proc, (gpointer)0);
@@ -1001,6 +1003,28 @@ SR_API int ds_wait_collect(int64_t timeout_ms)
 	}
 
 	return SR_OK;
+}
+
+SR_API int ds_get_collect_stats(struct ds_collect_stats *stats)
+{
+	if (stats == NULL)
+		return SR_ERR_ARG;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	*stats = lib_ctx.collect_stats;
+	g_mutex_unlock(&collect_lifecycle_mutex);
+	return SR_OK;
+}
+
+SR_PRIV void ds_collect_stats_add_dropped(uint64_t dropped_bytes)
+{
+	if (dropped_bytes == 0)
+		return;
+
+	g_mutex_lock(&collect_lifecycle_mutex);
+	lib_ctx.collect_stats.device_rx_bytes += dropped_bytes;
+	lib_ctx.collect_stats.device_dropped_bytes += dropped_bytes;
+	g_mutex_unlock(&collect_lifecycle_mutex);
 }
 
 /**
@@ -1326,6 +1350,21 @@ SR_PRIV int ds_data_forward(const struct sr_dev_inst *sdi,
 	{
 		sr_err("%s: packet was NULL", __func__);
 		return SR_ERR_ARG;
+	}
+
+	if (packet->type == SR_DF_LOGIC && packet->payload != NULL) {
+		const struct sr_datafeed_logic *logic =
+			(const struct sr_datafeed_logic *)packet->payload;
+
+		if (logic->length > 0) {
+			g_mutex_lock(&collect_lifecycle_mutex);
+			lib_ctx.collect_stats.device_rx_bytes += logic->length;
+			if (lib_ctx.data_forward_callback != NULL)
+				lib_ctx.collect_stats.device_forwarded_bytes += logic->length;
+			else
+				lib_ctx.collect_stats.device_dropped_bytes += logic->length;
+			g_mutex_unlock(&collect_lifecycle_mutex);
+		}
 	}
 
 	if (lib_ctx.data_forward_callback != NULL){

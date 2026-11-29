@@ -1152,6 +1152,13 @@ enum {
     DSL_ABORT = 8,
 };
 
+enum DSL_STOP_STATE {
+    DSL_STOP_NONE = 0,
+    DSL_STOP_REQUESTED = 1,
+    DSL_STOP_DRAINING = 2,
+    DSL_STOP_HARD_CANCEL = 3,
+};
+
 struct DSL_context {
     const struct DSL_profile *profile;
 	/*
@@ -1232,11 +1239,16 @@ struct DSL_context {
     gboolean mstatus_valid;
     struct sr_status mstatus;
     gboolean abort;
+    enum DSL_STOP_STATE stop_state;
+    gint force_stop_requested;
+    gboolean force_rdy_sent;
     gboolean overflow;
     int bw_limit;
     int empty_poll_count;
     int64_t last_idle_check_us;
     int64_t abort_start_us;
+    int64_t drain_start_us;
+    int64_t drain_timeout_us;
 
     int is_loop;
 };
@@ -1437,6 +1449,7 @@ SR_PRIV int dsl_config_list(int key, GVariant **data, const struct sr_dev_inst *
 SR_PRIV int dsl_dev_open(struct sr_dev_driver *di, struct sr_dev_inst *sdi, gboolean *fpga_done);
 SR_PRIV int dsl_dev_close(struct sr_dev_inst *sdi);
 SR_PRIV int dsl_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_data);
+SR_PRIV int dsl_dev_acquisition_force_stop(const struct sr_dev_inst *sdi, void *cb_data);
 SR_PRIV int dsl_dev_status_get(const struct sr_dev_inst *sdi, struct sr_status *status, gboolean prg);
 
 SR_PRIV unsigned int dsl_get_timeout(const struct sr_dev_inst *sdi);
