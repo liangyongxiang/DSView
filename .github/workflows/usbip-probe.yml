@@ -1,0 +1,129 @@
+name: USB/IP probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/usbip-probe
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install USB/IP and libusb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y usbip libusb-1.0-0-dev
+          sudo modprobe vhci_hcd
+      - name: Start server and attach device
+        run: |
+          set -euxo pipefail
+          python3 -u ci/usbip-probe/usbip_server.py > usbip-server.log 2>&1 &
+          echo "SERVER_PID=$!" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 30); do
+            if usbip list -r 127.0.0.1; then
+              break
+            fi
+            sleep 1
+          done
+          usbip list -r 127.0.0.1
+          sudo usbip attach -r 127.0.0.1 -b 1-1
+          sudo usbip port
+      - name: Build and run libusb probe
+        run: |
+          cc -Wall -Wextra -Werror ci/usbip-probe/libusb_probe.c -lusb-1.0 -o libusb-probe
+          sudo ./libusb-probe
+      - name: Diagnostics
+        if: always()
+        run: |
+          sudo usbip port || true
+          lsusb || true
+          lsusb -v -d 1209:0001 || true
+          sudo dmesg | tail -n 100 || true
+          cat usbip-server.log || true
+      - name: Detach and stop server
+        if: always()
+        run: |
+          sudo usbip detach -p 0 || true
+          if [[ -n "${SERVER_PID:-}" ]]; then kill "$SERVER_PID" || true; fi
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      USBIP_VERSION: 0.9.8.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install usbip-win2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = "USBip-$env:USBIP_VERSION-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/vadimgrn/usbip-win2/releases/download/v.$env:USBIP_VERSION/$installer" -OutFile $installer
+          $actual = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          if ($actual -ne '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a') { throw "checksum mismatch: $actual" }
+          $setup = Start-Process -FilePath ".\$installer" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/COMPONENTS=main,client' -Wait -PassThru
+          if ($setup.ExitCode -notin @(0, 3010)) { throw "usbip-win2 setup returned $($setup.ExitCode)" }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libusb
+      - name: Build libusb probe
+        shell: msys2 {0}
+        run: gcc -Wall -Wextra -Werror ci/usbip-probe/libusb_probe.c -lusb-1.0 -o libusb-probe.exe
+      - name: Start server and attach device
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $server = Start-Process -FilePath python -ArgumentList '-u','ci/usbip-probe/usbip_server.py' -RedirectStandardOutput usbip-server.log -RedirectStandardError usbip-server-error.log -PassThru
+          "SERVER_PID=$($server.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $usbip = "$env:ProgramFiles\USBip\usbip.exe"
+          for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $listing = & $usbip list -r 127.0.0.1 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -and $listing -match '1-1') { break }
+            if ($server.HasExited) { throw "USB/IP server exited with $($server.ExitCode)" }
+            Start-Sleep -Seconds 1
+          }
+          Write-Host $listing
+          if ($listing -notmatch '1-1') { throw 'USB/IP device did not become available' }
+          $attach = & $usbip attach -r 127.0.0.1 -b 1-1 2>&1 | Out-String
+          Write-Host $attach
+          if ($LASTEXITCODE -ne 0) { throw "usbip attach failed with $LASTEXITCODE" }
+          if ($attach -notmatch 'port\s+(\d+)') { throw 'could not determine attached port' }
+          "USBIP_PORT=$($Matches[1])" | Out-File -FilePath $env:GITHUB_ENV -Append
+          & $usbip port
+      - name: Run libusb probe
+        shell: msys2 {0}
+        run: |
+          for attempt in $(seq 1 30); do
+            if ./libusb-probe.exe; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          $usbip = "$env:ProgramFiles\USBip\usbip.exe"
+          & $usbip port
+          Get-PnpDevice | Where-Object { $_.InstanceId -match 'VID_1209' } | ForEach-Object {
+            $_ | Format-List Status, Class, FriendlyName, InstanceId, Problem, ConfigManagerErrorCode | Out-String | Write-Host
+            Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_Service -ErrorAction SilentlyContinue | Format-Table -AutoSize KeyName, Data | Out-String | Write-Host
+          }
+          Get-Content usbip-server.log -ErrorAction SilentlyContinue
+          Get-Content usbip-server-error.log -ErrorAction SilentlyContinue
+      - name: Detach and stop server
+        if: always()
+        shell: pwsh
+        run: |
+          $usbip = "$env:ProgramFiles\USBip\usbip.exe"
+          if ($env:USBIP_PORT) { & $usbip detach -p $env:USBIP_PORT }
+          if ($env:SERVER_PID) { Stop-Process -Id $env:SERVER_PID -Force -ErrorAction SilentlyContinue }
