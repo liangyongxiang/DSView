@@ -4,7 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - ci/dslogic-emu
+      - master
+      - ci/dslogic-emu*
+  pull_request:
+    branches:
+      - master
 
 permissions:
   contents: read
