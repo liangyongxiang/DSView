@@ -33,6 +33,7 @@ jobs:
       - name: Run Linux USB/IP probe
         run: |
           set -euxo pipefail
+          export LIBUSB_DEBUG=4
           cc -Wall -Wextra -Werror ci/usbip-probe/libusb_probe.c -lusb-1.0 -o libusb-probe
           python3 -u ci/usbip-probe/usbip_server.py > usbip-server.log 2>&1 &
           server_pid=$!
@@ -65,10 +66,20 @@ jobs:
           echo "Linux attach path: $USBIP_ATTACH_PATH"
           cat /sys/devices/platform/vhci_hcd.0/status
           sudo dmesg | tail -n 100
+          ls -l /dev/bus/usb/*/*
           probe_ok=0
           for attempt in $(seq 1 15); do
             echo "Linux enumeration attempt $attempt"
-            if sudo ./libusb-probe; then
+            for device in /sys/bus/usb/devices/*; do
+              if [[ -f "$device/idVendor" ]] && [[ "$(<"$device/idVendor")" == 1209 ]] && [[ "$(<"$device/idProduct")" == 0001 ]]; then
+                bus_number=$(<"$device/busnum")
+                device_number=$(<"$device/devnum")
+                node=$(printf '/dev/bus/usb/%03d/%03d' "$bus_number" "$device_number")
+                sudo chmod a+rw "$node"
+                ls -l "$node"
+              fi
+            done
+            if ./libusb-probe; then
               probe_ok=1
               break
             fi
@@ -124,7 +135,9 @@ jobs:
             mingw-w64-ucrt-x86_64-libusb
       - name: Build libusb probe
         shell: msys2 {0}
-        run: gcc -Wall -Wextra -Werror ci/usbip-probe/libusb_probe.c -lusb-1.0 -o libusb-probe.exe
+        run: |
+          gcc -Wall -Wextra -Werror ci/usbip-probe/libusb_probe.c -lusb-1.0 -o libusb-probe.exe
+          cp /ucrt64/bin/libusb-1.0.dll .
       - name: Run Windows USB/IP probe
         shell: pwsh
         run: |
@@ -135,6 +148,9 @@ jobs:
             exit 1
           }
           $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+          $env:LIBUSB_DEBUG = '4'
+          Get-Item (Resolve-Path .\libusb-1.0.dll) | Format-List FullName, Length, VersionInfo | Out-String | Write-Host
+          Get-FileHash .\libusb-1.0.dll -Algorithm SHA256 | Format-List | Out-String | Write-Host
           $usbip = "$env:ProgramFiles\USBip\usbip.exe"
           $instanceId = 'USB\VID_1209&PID_0001\PROBE0001'
           $server = $null

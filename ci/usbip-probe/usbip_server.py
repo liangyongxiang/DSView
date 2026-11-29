@@ -26,15 +26,24 @@ CONFIG = bytes.fromhex(
     "07 05 01 02 40 00 00"
     "07 05 81 02 40 00 00"
 )
-MS_OS_20 = bytes.fromhex(
-    "0a 00 00 00 00 00 03 06 1e 00"
-    "14 00 03 00 57 49 4e 55 53 42 00 00 00 00 00 00 00 00 00 00"
+MS_OS_PROPERTY_NAME = "DeviceInterfaceGUIDs\0".encode("utf-16le")
+MS_OS_PROPERTY_DATA = "{0C15D503-D017-46CE-9016-7B3F978721CC}\0\0".encode("utf-16le")
+MS_OS_REGISTRY_PROPERTY = (
+    struct.pack("<HHHH", 10 + len(MS_OS_PROPERTY_NAME) + len(MS_OS_PROPERTY_DATA), 4, 7, len(MS_OS_PROPERTY_NAME))
+    + MS_OS_PROPERTY_NAME
+    + struct.pack("<H", len(MS_OS_PROPERTY_DATA))
+    + MS_OS_PROPERTY_DATA
+)
+MS_OS_20 = (
+    struct.pack("<HHIH", 10, 0, 0x06030000, 30 + len(MS_OS_REGISTRY_PROPERTY))
+    + bytes.fromhex("14 00 03 00 57 49 4e 55 53 42 00 00 00 00 00 00 00 00 00 00")
+    + MS_OS_REGISTRY_PROPERTY
 )
 BOS = bytes.fromhex(
     "05 0f 21 00 01"
     "1c 10 05 00 df 60 dd d8 89 45 c7 4c 9c d2 65 9d 9e 64 8a 9f"
-    "00 00 03 06 1e 00 20 00"
-)
+    "00 00 03 06"
+) + struct.pack("<H", len(MS_OS_20)) + bytes.fromhex("20 00")
 
 
 def string_descriptor(text):
