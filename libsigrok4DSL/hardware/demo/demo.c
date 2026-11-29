@@ -626,7 +626,7 @@ static int hw_init(struct sr_context *sr_ctx)
     return std_hw_init(sr_ctx, di, LOG_PREFIX);
 }
 
-static int hw_clean_up()
+static int hw_clean_up(void)
 {
     return SR_OK;
 }
