@@ -550,7 +550,9 @@ class ContractHarness:
                 elif ev["event"] == "done":
                     done_ctrl_ev = ev
                     break
-            proc.stdin.close()
+            if proc.stdin is not None:
+                proc.stdin.close()
+                proc.stdin = None
             rest_out, err_out = proc.communicate(timeout=30)
             if rest_out:
                 ctrl_lines.append(rest_out)
