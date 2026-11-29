@@ -180,6 +180,7 @@ add_executable(dsview-cli-srzip-session-conversion-test
     waveform/session_metadata.c
     source/channel_selection_state.c
     support/json.c
+    ${DSVIEW_ROOT_DIR}/libsigrok4DSL/output/srzip.c
     ${DSVIEW_ROOT_DIR}/common/minizip/ioapi.c
     ${DSVIEW_ROOT_DIR}/common/minizip/zip.c
     ${DSVIEW_ROOT_DIR}/common/minizip/unzip.c

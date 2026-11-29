@@ -2,6 +2,7 @@
 #include "srzip_session_conversion.h"
 #include "waveform_archive_output.h"
 
+#include <errno.h>
 #include <minizip/unzip.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,8 @@ struct srzip_probe_info {
 };
 
 struct srzip_logic_chunk {
-	unsigned int index;
+	uint64_t index;
+	unz64_file_pos pos;
 	char *name;
 };
 
@@ -237,8 +239,9 @@ static int collect_srzip_logic_chunks(unzFile archive, GPtrArray **chunks_out)
 	do {
 		char entry_name[128];
 		unz_file_info64 info;
+		unz64_file_pos file_pos;
 		struct srzip_logic_chunk *chunk;
-		unsigned long chunk_index = 0;
+		uint64_t chunk_index = 0;
 
 		if (unzGetCurrentFileInfo64(archive, &info, entry_name,
 					    sizeof(entry_name), NULL, 0,
@@ -246,16 +249,33 @@ static int collect_srzip_logic_chunks(unzFile archive, GPtrArray **chunks_out)
 			g_ptr_array_free(chunks, TRUE);
 			return -1;
 		}
+		if (info.size_filename >= sizeof(entry_name)) {
+			g_ptr_array_free(chunks, TRUE);
+			return -1;
+		}
 
 		if (strcmp(entry_name, "logic-1") == 0) {
 			chunk_index = 1;
 		} else if (strncmp(entry_name, "logic-1-", 8) == 0) {
-			chunk_index = strtoul(entry_name + 8, NULL, 10);
+			const char *suffix = entry_name + 8;
+			char *endptr = NULL;
+
+			if (suffix[0] < '1' || suffix[0] > '9') {
+				g_ptr_array_free(chunks, TRUE);
+				return -1;
+			}
+			errno = 0;
+			chunk_index = g_ascii_strtoull(suffix, &endptr, 10);
+			if (errno != 0 || endptr == suffix || *endptr != '\0' ||
+			    chunk_index == 0) {
+				g_ptr_array_free(chunks, TRUE);
+				return -1;
+			}
 		} else {
 			continue;
 		}
 
-		if (chunk_index == 0) {
+		if (unzGetFilePos64(archive, &file_pos) != UNZ_OK) {
 			g_ptr_array_free(chunks, TRUE);
 			return -1;
 		}
@@ -265,7 +285,8 @@ static int collect_srzip_logic_chunks(unzFile archive, GPtrArray **chunks_out)
 			g_ptr_array_free(chunks, TRUE);
 			return -1;
 		}
-		chunk->index = (unsigned int)chunk_index;
+		chunk->index = chunk_index;
+		chunk->pos = file_pos;
 		chunk->name = g_strdup(entry_name);
 		if (!chunk->name) {
 			g_free(chunk);
@@ -281,6 +302,15 @@ static int collect_srzip_logic_chunks(unzFile archive, GPtrArray **chunks_out)
 	}
 
 	g_ptr_array_sort(chunks, compare_srzip_logic_chunk);
+	for (guint i = 0; i < chunks->len; i++) {
+		const struct srzip_logic_chunk *chunk =
+		    (const struct srzip_logic_chunk *)g_ptr_array_index(chunks, i);
+
+		if (chunk->index != (uint64_t)(i + 1U)) {
+			g_ptr_array_free(chunks, TRUE);
+			return -1;
+		}
+	}
 	*chunks_out = chunks;
 	return 0;
 }
@@ -360,7 +390,7 @@ static int replay_srzip_logic_chunks(unzFile archive,
 		uint8_t io_buf[65536];
 		int rd;
 
-		if (unzLocateFile(archive, chunk->name, 0) != UNZ_OK) {
+		if (unzGoToFilePos64(archive, &chunk->pos) != UNZ_OK) {
 			if (error_text_out)
 				*error_text_out = "failed to replay srzip logic chunk";
 			return -1;

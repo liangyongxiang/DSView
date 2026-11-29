@@ -9,6 +9,33 @@
 
 #include "channel_selection_state.h"
 #include "srzip_session_conversion.h"
+#include "libsigrok4DSL/libsigrok-internal.h"
+#include "log/xlog.h"
+
+extern SR_PRIV struct sr_output_module output_srzip;
+xlog_writer *sr_log = NULL;
+
+XLOG_API int xlog_err(xlog_writer *wr, const char *format, ...)
+{
+	(void)wr;
+	(void)format;
+	return 0;
+}
+
+SR_PRIV int sr_config_get(const struct sr_dev_driver *driver,
+			  const struct sr_dev_inst *sdi,
+			  const struct sr_channel *ch,
+			  const struct sr_channel_group *cg,
+			  int key, GVariant **data)
+{
+	(void)driver;
+	(void)sdi;
+	(void)ch;
+	(void)cg;
+	(void)key;
+	(void)data;
+	return SR_ERR_NA;
+}
 
 static void fail_test(const char *name, const char *message)
 {
@@ -255,9 +282,225 @@ static void test_srzip_to_dsl_conversion(void)
 	g_free(tmp_dir);
 }
 
+static void test_srzip_32769_chunks_roundtrip(void)
+{
+	enum { CHUNK_COUNT = 32769 };
+	struct sr_dev_inst sdi;
+	struct sr_channel ch0;
+	struct sr_output out;
+	struct sr_config src;
+	struct sr_datafeed_meta meta;
+	struct sr_datafeed_logic logic;
+	struct sr_datafeed_packet packet;
+	struct channel_selection_state state;
+	struct cli_srzip_session_conversion_request request;
+	struct cli_srzip_session_conversion_result result;
+	const char *error_text = NULL;
+	GHashTable *options;
+	GSList *cfg;
+	GString *out_str = NULL;
+	gchar *tmp_dir;
+	gchar *sr_path;
+	gchar *dsl_path;
+	guint8 sample = 0x01;
+	unzFile archive;
+	char entry_name[128];
+	unz_file_info64 info;
+	int found_32768 = 0;
+	int found_32769 = 0;
+
+	tmp_dir = g_dir_make_tmp("dsview-cli-srzip-chunks-test-XXXXXX", NULL);
+	expect_true("srzip_32769_chunks", tmp_dir != NULL,
+		    "failed to allocate temp directory");
+	sr_path = g_build_filename(tmp_dir, "chunks.sr", NULL);
+	dsl_path = g_build_filename(tmp_dir, "chunks.dsl", NULL);
+
+	memset(&sdi, 0, sizeof(sdi));
+	memset(&ch0, 0, sizeof(ch0));
+	ch0.index = 0;
+	ch0.type = SR_CHANNEL_LOGIC;
+	ch0.enabled = TRUE;
+	ch0.name = "D0";
+	sdi.channels = g_slist_append(NULL, &ch0);
+
+	memset(&out, 0, sizeof(out));
+	out.module = &output_srzip;
+	out.sdi = &sdi;
+
+	options = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+					(GDestroyNotify)g_variant_unref);
+	g_hash_table_insert(options, "filename",
+			    g_variant_ref_sink(g_variant_new_bytestring(sr_path)));
+	expect_true("srzip_32769_chunks",
+		    output_srzip.init(&out, options) == SR_OK,
+		    "output_srzip.init failed");
+	g_hash_table_destroy(options);
+
+	memset(&src, 0, sizeof(src));
+	memset(&meta, 0, sizeof(meta));
+	memset(&packet, 0, sizeof(packet));
+	src.key = SR_CONF_SAMPLERATE;
+	src.data = g_variant_ref_sink(g_variant_new_uint64(1000000ULL));
+	cfg = g_slist_append(NULL, &src);
+	meta.config = cfg;
+	packet.type = SR_DF_META;
+	packet.payload = &meta;
+	expect_true("srzip_32769_chunks",
+		    output_srzip.receive(&out, &packet, &out_str) == SR_OK,
+		    "output_srzip meta receive failed");
+	g_slist_free(cfg);
+	g_variant_unref(src.data);
+
+	memset(&logic, 0, sizeof(logic));
+	logic.length = 1;
+	logic.unitsize = 1;
+	logic.format = LA_SPLIT_DATA;
+	logic.data = &sample;
+	packet.type = SR_DF_LOGIC;
+	packet.payload = &logic;
+	for (int i = 0; i < CHUNK_COUNT; i++) {
+		sample = (guint8)(i & 1);
+		expect_true("srzip_32769_chunks",
+			    output_srzip.receive(&out, &packet, &out_str) == SR_OK,
+			    "output_srzip logic receive failed");
+	}
+	expect_true("srzip_32769_chunks", output_srzip.cleanup(&out) == SR_OK,
+		    "output_srzip cleanup failed");
+	g_slist_free(sdi.channels);
+
+	archive = unzOpen64(sr_path);
+	expect_true("srzip_32769_chunks", archive != NULL,
+		    "failed to reopen generated srzip");
+	expect_true("srzip_32769_chunks", unzGoToFirstFile(archive) == UNZ_OK,
+		    "failed to iterate srzip");
+	do {
+		expect_true("srzip_32769_chunks",
+			    unzGetCurrentFileInfo64(archive, &info, entry_name,
+						    sizeof(entry_name), NULL, 0,
+						    NULL, 0) == UNZ_OK,
+			    "failed to read zip entry info");
+		expect_true("srzip_32769_chunks",
+			    strncmp(entry_name, "logic-1--", 9) != 0,
+			    "negative chunk index generated");
+		if (strcmp(entry_name, "logic-1-32768") == 0)
+			found_32768++;
+		else if (strcmp(entry_name, "logic-1-32769") == 0)
+			found_32769++;
+	} while (unzGoToNextFile(archive) == UNZ_OK);
+	unzClose(archive);
+	expect_true("srzip_32769_chunks", found_32768 == 1 && found_32769 == 1,
+		    "missing expected 32768/32769 chunk entries");
+
+	cli_source_channel_selection_reset_defaults(&state);
+	cli_source_channel_selection_clear_request(&state);
+	memset(&request, 0, sizeof(request));
+	memset(&result, 0, sizeof(result));
+	request.input_file = sr_path;
+	request.output_file = dsl_path;
+	request.channel_state = &state;
+	request.has_requested_channels = FALSE;
+	expect_true("srzip_32769_chunks",
+		    cli_waveform_srzip_session_convert_to_dsl(&request, &result,
+							      &error_text) == 0,
+		    error_text ? error_text : "32769-chunk conversion failed");
+	expect_true("srzip_32769_chunks", result.sample_count == CHUNK_COUNT,
+		    "32769-chunk sample count mismatch");
+
+	g_remove(dsl_path);
+	g_remove(sr_path);
+	g_free(dsl_path);
+	g_free(sr_path);
+	g_rmdir(tmp_dir);
+	g_free(tmp_dir);
+}
+
+static void create_custom_srzip(const char *archive_path,
+				const char *const *entry_names,
+				size_t entry_count)
+{
+	static const char metadata_text[] =
+	    "[device 1]\n"
+	    "capturefile=logic-1\n"
+	    "samplerate=1000000 Hz\n"
+	    "unitsize=1\n"
+	    "probe1=D0\n";
+	static const guint8 logic_byte[1] = { 0x01 };
+	zip_fileinfo zi;
+	zipFile archive;
+
+	memset(&zi, 0, sizeof(zi));
+	g_remove(archive_path);
+	archive = zipOpen64(archive_path, FALSE);
+	expect_true("create_custom_srzip", archive != NULL, "zipOpen64 failed");
+	expect_true("create_custom_srzip",
+		    write_zip_text_entry(archive, &zi, "metadata", metadata_text) == 0,
+		    "write metadata failed");
+	for (size_t i = 0; i < entry_count; i++) {
+		expect_true("create_custom_srzip",
+			    write_zip_bytes_entry(archive, &zi, entry_names[i],
+						  logic_byte, sizeof(logic_byte)) == 0,
+			    "write chunk failed");
+	}
+	zipClose(archive, NULL);
+}
+
+static void test_srzip_rejects_invalid_chunks(void)
+{
+	static const char *const negative_names[] = { "logic-1-1", "logic-1--32768" };
+	static const char *const duplicate_names[] = { "logic-1-1", "logic-1-1" };
+	static const char *const gap_names[] = { "logic-1-1", "logic-1-3" };
+	const struct {
+		const char *label;
+		const char *const *names;
+		size_t count;
+	} cases[] = {
+		{ "negative", negative_names, 2 },
+		{ "duplicate", duplicate_names, 2 },
+		{ "gap", gap_names, 2 },
+	};
+	gchar *tmp_dir = g_dir_make_tmp("dsview-cli-srzip-invalid-XXXXXX", NULL);
+	gchar *sr_path;
+	gchar *dsl_path;
+
+	expect_true("srzip_invalid_chunks", tmp_dir != NULL,
+		    "failed to allocate temp directory");
+	sr_path = g_build_filename(tmp_dir, "bad.sr", NULL);
+	dsl_path = g_build_filename(tmp_dir, "bad.dsl", NULL);
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct channel_selection_state state;
+		struct cli_srzip_session_conversion_request request;
+		struct cli_srzip_session_conversion_result result;
+		const char *error_text = NULL;
+
+		create_custom_srzip(sr_path, cases[i].names, cases[i].count);
+		cli_source_channel_selection_reset_defaults(&state);
+		cli_source_channel_selection_clear_request(&state);
+		memset(&request, 0, sizeof(request));
+		memset(&result, 0, sizeof(result));
+		request.input_file = sr_path;
+		request.output_file = dsl_path;
+		request.channel_state = &state;
+		request.has_requested_channels = FALSE;
+		expect_true(cases[i].label,
+			    cli_waveform_srzip_session_convert_to_dsl(&request, &result,
+								      &error_text) != 0,
+			    "invalid chunk archive should be rejected");
+		g_remove(dsl_path);
+		g_remove(sr_path);
+	}
+
+	g_free(dsl_path);
+	g_free(sr_path);
+	g_rmdir(tmp_dir);
+	g_free(tmp_dir);
+}
+
 int main(void)
 {
 	test_srzip_to_dsl_conversion();
+	test_srzip_32769_chunks_roundtrip();
+	test_srzip_rejects_invalid_chunks();
 	printf("srzip_session_conversion_test: PASS\n");
 	return 0;
 }

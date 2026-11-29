@@ -41,7 +41,7 @@ struct out_context {
 	int 		bCreated;
     zip_fileinfo zi;
 	GKeyFile 	*meta;
-	int 		chunk_index;
+	uint64_t 	chunk_index;
 };
 
 static int init(struct sr_output *o, GHashTable *options)
@@ -231,7 +231,7 @@ static int append_archive_data(const struct sr_output *o, const char *buf,
 		int unitsize, int length)
 {
 	struct out_context *outc;
-	char chunkname[20];
+	char chunkname[48];
 
 	outc = o->priv;
  
@@ -247,7 +247,7 @@ static int append_archive_data(const struct sr_output *o, const char *buf,
 	} 
 
 	outc->chunk_index++;
-	snprintf(chunkname, 19, "logic-1-%d", (short)outc->chunk_index);
+	g_snprintf(chunkname, sizeof(chunkname), "logic-1-%" G_GUINT64_FORMAT, outc->chunk_index);
 
 	add_file_from_buffer(outc->zipArchive, &outc->zi, 
 			(const char*)chunkname, buf, length);
