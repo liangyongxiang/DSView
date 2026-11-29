@@ -113,6 +113,59 @@ jobs:
             exit 1
           fi
 
+      - name: Clean PATH smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = (Resolve-Path 'release').Path
+          $smokeDir = Join-Path (Resolve-Path 'build').Path 'clean-path-smoke'
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          New-Item -ItemType Directory -Path $smokeDir | Out-Null
+
+          $env:PATH = "$releaseDir;C:\Windows\System32"
+          $cli = Join-Path $releaseDir 'dsview-cli.exe'
+
+          function Invoke-CleanCli {
+            param([string[]]$CliArgs)
+            & $cli @CliArgs
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+              $u32 = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$code), 0)
+              $hex = ('0x{0:X8}' -f $u32)
+              Write-Host "::error::dsview-cli.exe failed with exit code $code ($hex) [0xC0000135 = STATUS_DLL_NOT_FOUND]"
+              exit $code
+            }
+          }
+
+          Invoke-CleanCli @('--version')
+
+          $smokeDsl = Join-Path $smokeDir 'smoke.dsl'
+          $smokeJson = Join-Path $smokeDir 'smoke.json'
+          Invoke-CleanCli @(
+            '-d', 'virtual-demo',
+            '-c', 'samplerate=1M',
+            '--samples', '16384',
+            '-C', '0-3',
+            '-O', 'dsl',
+            '-o', $smokeDsl,
+            '--json', $smokeJson
+          )
+
+          if (-not (Test-Path $smokeDsl) -or (Get-Item $smokeDsl).Length -le 0) {
+            Write-Host "::error::Missing or empty capture artifact: $smokeDsl"
+            exit 1
+          }
+          if (-not (Test-Path $smokeJson) -or (Get-Item $smokeJson).Length -le 0) {
+            Write-Host "::error::Missing or empty JSON artifact: $smokeJson"
+            exit 1
+          }
+          $summary = Get-Content $smokeJson -Raw | ConvertFrom-Json
+          if (-not $summary.success -or [int64]$summary.result.samples -le 0) {
+            Write-Host "::error::Unexpected smoke capture result: $(Get-Content $smokeJson -Raw)"
+            exit 1
+          }
+          Write-Host "Clean PATH smoke OK: samples=$($summary.result.samples) dsl=$((Get-Item $smokeDsl).Length)B"
+
       - name: Contract tests (staged, virtual-demo)
         run: |
           "$MINGW_PREFIX/bin/python.exe" cli/tests/contract.py \
@@ -129,6 +182,7 @@ jobs:
           path: |
             build/ctest.log
             build/Testing/Temporary/
+            build/clean-path-smoke/
             build/contract-windows/
 
       - name: Upload staged artifact
